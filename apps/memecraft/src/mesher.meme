@@ -1,0 +1,411 @@
+// apps/memecraft/src/mesher.meme
+// Fast culled 24B-vertex chunk mesher for infinite (cx, cz) chunks + outline & colored entity meshes
+
+import "egui";
+import "math";
+import "./blocks.meme" as blocks;
+import "./world.meme" as world;
+
+fn packColor(r, g, b, a) {
+    return (r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | ((a & 255) << 24);
+}
+
+fn pushVert(vb, x, y, z, u, v, col) {
+    vb.push_f32_le(x);
+    vb.push_f32_le(y);
+    vb.push_f32_le(z);
+    vb.push_f32_le(u);
+    vb.push_f32_le(v);
+    vb.push_u32_le(col);
+}
+
+fn calcAoFactor(side1, side2, corner) {
+    if (side1 && side2) { return 0.52; }
+    let occl = (side1 ? 1 : 0) + (side2 ? 1 : 0) + (corner ? 1 : 0);
+    if (occl == 0) { return 1.0; }
+    if (occl == 1) { return 0.84; }
+    if (occl == 2) { return 0.68; }
+    return 0.54;
+}
+
+fn emitQuadXYZ(vb, ib, x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3, tile, c0, c1, c2, c3, flipQuad) {
+    let base = math.floor(vb.length() / 24);
+    let col = tile % 16;
+    let row = math.floor(tile / 16);
+    let u0 = col * 0.0625 + 0.001;
+    let v0 = row * 0.0625 + 0.001;
+    let u1 = (col + 1) * 0.0625 - 0.001;
+    let v1 = (row + 1) * 0.0625 - 0.001;
+
+    pushVert(vb, x0, y0, z0, u0, v0, c0);
+    pushVert(vb, x1, y1, z1, u1, v0, c1);
+    pushVert(vb, x2, y2, z2, u1, v1, c2);
+    pushVert(vb, x3, y3, z3, u0, v1, c3);
+
+    if (flipQuad) {
+        ib.push_u32_le(base + 1); ib.push_u32_le(base + 2); ib.push_u32_le(base + 3);
+        ib.push_u32_le(base + 1); ib.push_u32_le(base + 3); ib.push_u32_le(base + 0);
+    } else {
+        ib.push_u32_le(base + 0); ib.push_u32_le(base + 1); ib.push_u32_le(base + 2);
+        ib.push_u32_le(base + 0); ib.push_u32_le(base + 2); ib.push_u32_le(base + 3);
+    }
+}
+
+fn emitQuad(vb, ib, p0, p1, p2, p3, tile, c0, c1, c2, c3, flipQuad) {
+    emitQuadXYZ(vb, ib, p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2], p3[0], p3[1], p3[2], tile, c0, c1, c2, c3, flipQuad);
+}
+
+// Opaque lookup table by block id (0..30): 1 = fully opaque solid cube, 0 = air/transparent/non-cube
+let OPAQUE_LUT = [
+    0, 1, 1, 1, 1, 1, 0, 1, 1, 0,
+    0, 1, 1, 1, 1, 1, 0, 1, 0, 1,
+    1, 1, 1, 1, 0, 1, 0, 0, 0, 0,
+    0
+];
+
+fn isBlockOpaque(bid) {
+    if (bid < 0 || bid > 30) { return 0; }
+    return OPAQUE_LUT[bid];
+}
+
+fn emitBox(vb, ib, x0, y0, z0, x1, y1, z1, bid, br, alpha) {
+    let sTop = math.floor(255.0 * br);
+    let sBot = math.floor(255.0 * br * 0.56);
+    let sZ   = math.floor(255.0 * br * 0.88);
+    let sX   = math.floor(255.0 * br * 0.78);
+    let cTop = packColor(sTop, sTop, sTop, alpha);
+    let cBot = packColor(sBot, sBot, sBot, alpha);
+    let cZ   = packColor(sZ, sZ, sZ, alpha);
+    let cX   = packColor(sX, sX, sX, alpha);
+    emitQuadXYZ(vb, ib, x0, y1, z0, x1, y1, z0, x1, y1, z1, x0, y1, z1, blocks.getTileIndex(bid, 0), cTop, cTop, cTop, cTop, jhooth);
+    emitQuadXYZ(vb, ib, x0, y0, z1, x1, y0, z1, x1, y0, z0, x0, y0, z0, blocks.getTileIndex(bid, 1), cBot, cBot, cBot, cBot, jhooth);
+    emitQuadXYZ(vb, ib, x0, y1, z1, x1, y1, z1, x1, y0, z1, x0, y0, z1, blocks.getTileIndex(bid, 2), cZ, cZ, cZ, cZ, jhooth);
+    emitQuadXYZ(vb, ib, x1, y1, z0, x0, y1, z0, x0, y0, z0, x1, y0, z0, blocks.getTileIndex(bid, 3), cZ, cZ, cZ, cZ, jhooth);
+    emitQuadXYZ(vb, ib, x1, y1, z1, x1, y1, z0, x1, y0, z0, x1, y0, z1, blocks.getTileIndex(bid, 4), cX, cX, cX, cX, jhooth);
+    emitQuadXYZ(vb, ib, x0, y1, z0, x0, y1, z1, x0, y0, z1, x0, y0, z0, blocks.getTileIndex(bid, 5), cX, cX, cX, cX, jhooth);
+}
+
+fn fastGetnb(w, blks, bPX, bNX, bPZ, bNZ, baseX, baseZ, lx, ly, lz) {
+    if (ly < 0 || ly >= world.CHUNK_H) { return 0; }
+    let yOff = ly * 256;
+    if (lx >= 0 && lx < 16) {
+        if (lz >= 0 && lz < 16) { return blks.read_u8(yOff + (lz * 16) + lx); }
+        if (lz == 16) { return (bPZ != nalla) ? bPZ.read_u8(yOff + lx) : 0; }
+        if (lz == -1) { return (bNZ != nalla) ? bNZ.read_u8(yOff + 240 + lx) : 0; }
+    } else if (lz >= 0 && lz < 16) {
+        if (lx == 16) { return (bPX != nalla) ? bPX.read_u8(yOff + (lz * 16)) : 0; }
+        if (lx == -1) { return (bNX != nalla) ? bNX.read_u8(yOff + (lz * 16) + 15) : 0; }
+    }
+    return world.getBlock(w, baseX + lx, ly, baseZ + lz);
+}
+
+fn fastLightNb(w, lgts, lPX, lNX, lPZ, lNZ, baseX, baseZ, lx, ly, lz, skyMult) {
+    let p = 240;
+    if (ly >= 0 && ly < world.CHUNK_H) {
+        let yOff = ly * 256;
+        if (lx >= 0 && lx < 16) {
+            if (lz >= 0 && lz < 16) {
+                p = lgts.read_u8(yOff + (lz * 16) + lx);
+            } else if (lz == 16) {
+                p = (lPZ != nalla) ? lPZ.read_u8(yOff + lx) : 240;
+            } else if (lz == -1) {
+                p = (lNZ != nalla) ? lNZ.read_u8(yOff + 240 + lx) : 240;
+            } else {
+                p = world.getPackedLight(w, baseX + lx, ly, baseZ + lz);
+            }
+        } else if (lz >= 0 && lz < 16) {
+            if (lx == 16) {
+                p = (lPX != nalla) ? lPX.read_u8(yOff + (lz * 16)) : 240;
+            } else if (lx == -1) {
+                p = (lNX != nalla) ? lNX.read_u8(yOff + (lz * 16) + 15) : 240;
+            } else {
+                p = world.getPackedLight(w, baseX + lx, ly, baseZ + lz);
+            }
+        } else {
+            p = world.getPackedLight(w, baseX + lx, ly, baseZ + lz);
+        }
+    }
+    let sky = ((p >> 4) & 15) / 15.0;
+    let torch = (p & 15) / 15.0;
+    let br = math.max(sky * skyMult, torch * 0.96);
+    if (br < 0.14) { return 0.14; }
+    if (br > 1.0) { return 1.0; }
+    return br;
+}
+
+fn buildChunkBuffers(w, cx, cz, skyMult) {
+    let ch = world.getChunk(w, cx, cz);
+    if (ch == nalla) {
+        return {"vb0": bytes(0), "ib0": bytes(0), "vb1": bytes(0), "ib1": bytes(0), "vb2": bytes(0), "ib2": bytes(0)};
+    }
+    let blks = ch["blocks"];
+    let lgts = ch["light"];
+    let cPX = world.getChunk(w, cx + 1, cz);
+    let cNX = world.getChunk(w, cx - 1, cz);
+    let cPZ = world.getChunk(w, cx, cz + 1);
+    let cNZ = world.getChunk(w, cx, cz - 1);
+    let bPX = (cPX != nalla) ? cPX["blocks"] : nalla;
+    let bNX = (cNX != nalla) ? cNX["blocks"] : nalla;
+    let bPZ = (cPZ != nalla) ? cPZ["blocks"] : nalla;
+    let bNZ = (cNZ != nalla) ? cNZ["blocks"] : nalla;
+    let lPX = (cPX != nalla) ? cPX["light"] : nalla;
+    let lNX = (cNX != nalla) ? cNX["light"] : nalla;
+    let lPZ = (cPZ != nalla) ? cPZ["light"] : nalla;
+    let lNZ = (cNZ != nalla) ? cNZ["light"] : nalla;
+
+    let chMaxY = ch["maxY"];
+    let scanTop = math.min(world.CHUNK_H - 1, chMaxY + 1);
+    let baseX = cx * 16;
+    let baseZ = cz * 16;
+
+    let vb0 = bytes(0); let ib0 = bytes(0);
+    let vb1 = bytes(0); let ib1 = bytes(0);
+    let vb2 = bytes(0); let ib2 = bytes(0);
+
+    for ly in 0..(scanTop + 1) {
+        let yBase = ly * 256;
+        for lz in 0..16 {
+            let wz = baseZ + lz;
+            let yzBase = yBase + (lz * 16);
+            let zInner = (lz > 0 && lz < 15);
+            for lx in 0..16 {
+                let idx = yzBase + lx;
+                let bid = blks.read_u8(idx);
+                if (bid == 0) { continue; }
+
+                let nbTop = (ly < world.CHUNK_H - 1) ? blks.read_u8(idx + 256) : 0;
+                let nbBot = (ly > 0) ? blks.read_u8(idx - 256) : 1;
+                let nbPZ = 0;
+                let nbNZ = 0;
+                let nbPX = 0;
+                let nbNX = 0;
+                if (zInner && lx > 0 && lx < 15) {
+                    nbPZ = blks.read_u8(idx + 16);
+                    nbNZ = blks.read_u8(idx - 16);
+                    nbPX = blks.read_u8(idx + 1);
+                    nbNX = blks.read_u8(idx - 1);
+                } else {
+                    nbPZ = (lz < 15) ? blks.read_u8(idx + 16) : ((bPZ != nalla) ? bPZ.read_u8(yBase + lx) : 0);
+                    nbNZ = (lz > 0) ? blks.read_u8(idx - 16) : ((bNZ != nalla) ? bNZ.read_u8(yBase + 240 + lx) : 0);
+                    nbPX = (lx < 15) ? blks.read_u8(idx + 1) : ((bPX != nalla) ? bPX.read_u8(yzBase) : 0);
+                    nbNX = (lx > 0) ? blks.read_u8(idx - 1) : ((bNX != nalla) ? bNX.read_u8(yzBase + 15) : 0);
+                }
+
+                // Fast underground occlusion skip: surrounded opaque block needs zero work
+                if (isBlockOpaque(bid) == 1 &&
+                    isBlockOpaque(nbTop) == 1 && isBlockOpaque(nbBot) == 1 &&
+                    isBlockOpaque(nbPZ) == 1 && isBlockOpaque(nbNZ) == 1 &&
+                    isBlockOpaque(nbPX) == 1 && isBlockOpaque(nbNX) == 1) {
+                    continue;
+                }
+
+                let wx = baseX + lx;
+                let pMode = blocks.getPassMode(bid);
+                let vb = (pMode == 0) ? vb0 : ((pMode == 1) ? vb1 : vb2);
+                let ib = (pMode == 0) ? ib0 : ((pMode == 1) ? ib1 : ib2);
+
+                if (bid == blocks.BLOCK_TORCH) {
+                    let colT = packColor(255, 244, 210, 255);
+                    emitQuadXYZ(vb, ib, wx + 0.25, ly + 0.85, wz + 0.50, wx + 0.75, ly + 0.85, wz + 0.50, wx + 0.75, ly * 1.0, wz + 0.50, wx + 0.25, ly * 1.0, wz + 0.50, 19, colT, colT, colT, colT, jhooth);
+                    emitQuadXYZ(vb, ib, wx + 0.50, ly + 0.85, wz + 0.25, wx + 0.50, ly + 0.85, wz + 0.75, wx + 0.50, ly * 1.0, wz + 0.75, wx + 0.50, ly * 1.0, wz + 0.25, 19, colT, colT, colT, colT, jhooth);
+                    continue;
+                }
+
+                if (bid == blocks.BLOCK_CHEST || bid == blocks.BLOCK_OAK_SLAB || bid == blocks.BLOCK_OAK_STAIRS || bid == blocks.BLOCK_DOOR_CLOSED || bid == blocks.BLOCK_DOOR_OPEN || bid == blocks.BLOCK_LADDER) {
+                    let brS = math.max(
+                        fastLightNb(w, lgts, lPX, lNX, lPZ, lNZ, baseX, baseZ, lx, ly, lz, skyMult),
+                        fastLightNb(w, lgts, lPX, lNX, lPZ, lNZ, baseX, baseZ, lx, ly + 1, lz, skyMult)
+                    );
+                    if (bid == blocks.BLOCK_CHEST) {
+                        emitBox(vb, ib, wx + 0.03, ly * 1.0, wz + 0.03, wx + 0.97, ly + 0.94, wz + 0.97, bid, brS, 255);
+                    } else if (bid == blocks.BLOCK_OAK_SLAB) {
+                        emitBox(vb, ib, wx * 1.0, ly * 1.0, wz * 1.0, wx + 1.0, ly + 0.5, wz + 1.0, bid, brS, 255);
+                    } else if (bid == blocks.BLOCK_OAK_STAIRS) {
+                        emitBox(vb, ib, wx * 1.0, ly * 1.0, wz * 1.0, wx + 1.0, ly + 0.5, wz + 1.0, bid, brS, 255);
+                        emitBox(vb, ib, wx * 1.0, ly + 0.5, wz * 1.0, wx + 1.0, ly + 1.0, wz + 0.5, bid, brS, 255);
+                    } else if (bid == blocks.BLOCK_DOOR_CLOSED) {
+                        emitBox(vb, ib, wx * 1.0, ly * 1.0, wz + 0.8125, wx + 1.0, ly + 1.0, wz + 1.0, bid, brS, 255);
+                    } else if (bid == blocks.BLOCK_DOOR_OPEN) {
+                        emitBox(vb, ib, wx * 1.0, ly * 1.0, wz * 1.0, wx + 0.1875, ly + 1.0, wz + 1.0, bid, brS, 255);
+                    } else {
+                        // Ladder: mount onto adjacent solid face, defaulting to -Z wall
+                        let sL = math.floor(255.0 * brS * 0.92);
+                        let cL = packColor(sL, sL, sL, 255);
+                        let lt = blocks.getTileIndex(bid, 2);
+                        if (isBlockOpaque(nbPZ) == 1) {
+                            emitQuadXYZ(vb, ib, wx + 1.0, ly + 1.0, wz + 0.94, wx * 1.0, ly + 1.0, wz + 0.94, wx * 1.0, ly * 1.0, wz + 0.94, wx + 1.0, ly * 1.0, wz + 0.94, lt, cL, cL, cL, cL, jhooth);
+                            emitQuadXYZ(vb, ib, wx * 1.0, ly + 1.0, wz + 0.94, wx + 1.0, ly + 1.0, wz + 0.94, wx + 1.0, ly * 1.0, wz + 0.94, wx * 1.0, ly * 1.0, wz + 0.94, lt, cL, cL, cL, cL, jhooth);
+                        } else if (isBlockOpaque(nbNX) == 1) {
+                            emitQuadXYZ(vb, ib, wx + 0.06, ly + 1.0, wz * 1.0, wx + 0.06, ly + 1.0, wz + 1.0, wx + 0.06, ly * 1.0, wz + 1.0, wx + 0.06, ly * 1.0, wz * 1.0, lt, cL, cL, cL, cL, jhooth);
+                            emitQuadXYZ(vb, ib, wx + 0.06, ly + 1.0, wz + 1.0, wx + 0.06, ly + 1.0, wz * 1.0, wx + 0.06, ly * 1.0, wz * 1.0, wx + 0.06, ly * 1.0, wz + 1.0, lt, cL, cL, cL, cL, jhooth);
+                        } else if (isBlockOpaque(nbPX) == 1) {
+                            emitQuadXYZ(vb, ib, wx + 0.94, ly + 1.0, wz + 1.0, wx + 0.94, ly + 1.0, wz * 1.0, wx + 0.94, ly * 1.0, wz * 1.0, wx + 0.94, ly * 1.0, wz + 1.0, lt, cL, cL, cL, cL, jhooth);
+                            emitQuadXYZ(vb, ib, wx + 0.94, ly + 1.0, wz * 1.0, wx + 0.94, ly + 1.0, wz + 1.0, wx + 0.94, ly * 1.0, wz + 1.0, wx + 0.94, ly * 1.0, wz * 1.0, lt, cL, cL, cL, cL, jhooth);
+                        } else {
+                            emitQuadXYZ(vb, ib, wx * 1.0, ly + 1.0, wz + 0.06, wx + 1.0, ly + 1.0, wz + 0.06, wx + 1.0, ly * 1.0, wz + 0.06, wx * 1.0, ly * 1.0, wz + 0.06, lt, cL, cL, cL, cL, jhooth);
+                            emitQuadXYZ(vb, ib, wx + 1.0, ly + 1.0, wz + 0.06, wx * 1.0, ly + 1.0, wz + 0.06, wx * 1.0, ly * 1.0, wz + 0.06, wx + 1.0, ly * 1.0, wz + 0.06, lt, cL, cL, cL, cL, jhooth);
+                        }
+                    }
+                    continue;
+                }
+
+                let topY = (bid == 10 && nbTop == 0) ? (ly + 0.86) : (ly + 1.0);
+                let botY = ly * 1.0;
+                let alpha = (pMode == 2) ? 190 : 255;
+
+                // Top +Y
+                if ((nbTop == 0) || (isBlockOpaque(nbTop) == 0 && nbTop != bid)) {
+                    let br = fastLightNb(w, lgts, lPX, lNX, lPZ, lNZ, baseX, baseZ, lx, ly + 1, lz, skyMult);
+                    let nx1 = isBlockOpaque(fastGetnb(w, blks, bPX, bNX, bPZ, bNZ, baseX, baseZ, lx - 1, ly + 1, lz)) == 1;
+                    let px1 = isBlockOpaque(fastGetnb(w, blks, bPX, bNX, bPZ, bNZ, baseX, baseZ, lx + 1, ly + 1, lz)) == 1;
+                    let nz1 = isBlockOpaque(fastGetnb(w, blks, bPX, bNX, bPZ, bNZ, baseX, baseZ, lx, ly + 1, lz - 1)) == 1;
+                    let pz1 = isBlockOpaque(fastGetnb(w, blks, bPX, bNX, bPZ, bNZ, baseX, baseZ, lx, ly + 1, lz + 1)) == 1;
+                    let ao00 = calcAoFactor(nx1, nz1, isBlockOpaque(fastGetnb(w, blks, bPX, bNX, bPZ, bNZ, baseX, baseZ, lx - 1, ly + 1, lz - 1)) == 1);
+                    let ao10 = calcAoFactor(px1, nz1, isBlockOpaque(fastGetnb(w, blks, bPX, bNX, bPZ, bNZ, baseX, baseZ, lx + 1, ly + 1, lz - 1)) == 1);
+                    let ao11 = calcAoFactor(px1, pz1, isBlockOpaque(fastGetnb(w, blks, bPX, bNX, bPZ, bNZ, baseX, baseZ, lx + 1, ly + 1, lz + 1)) == 1);
+                    let ao01 = calcAoFactor(nx1, pz1, isBlockOpaque(fastGetnb(w, blks, bPX, bNX, bPZ, bNZ, baseX, baseZ, lx - 1, ly + 1, lz + 1)) == 1);
+                    let s0 = math.floor(255.0 * br * ao00);
+                    let s1 = math.floor(255.0 * br * ao10);
+                    let s2 = math.floor(255.0 * br * ao11);
+                    let s3 = math.floor(255.0 * br * ao01);
+                    emitQuadXYZ(vb, ib,
+                        wx * 1.0, topY, wz * 1.0, wx + 1.0, topY, wz * 1.0,
+                        wx + 1.0, topY, wz + 1.0, wx * 1.0, topY, wz + 1.0,
+                        blocks.getTileIndex(bid, 0),
+                        packColor(s0,s0,s0,alpha), packColor(s1,s1,s1,alpha), packColor(s2,s2,s2,alpha), packColor(s3,s3,s3,alpha),
+                        (ao00 + ao11 < ao10 + ao01));
+                }
+
+                // Bottom -Y
+                if (ly > 0 && ((nbBot == 0) || (isBlockOpaque(nbBot) == 0 && nbBot != bid))) {
+                    let s = math.floor(255.0 * fastLightNb(w, lgts, lPX, lNX, lPZ, lNZ, baseX, baseZ, lx, ly - 1, lz, skyMult) * 0.56);
+                    let c = packColor(s, s, s, alpha);
+                    emitQuadXYZ(vb, ib,
+                        wx * 1.0, botY, wz + 1.0, wx + 1.0, botY, wz + 1.0,
+                        wx + 1.0, botY, wz * 1.0, wx * 1.0, botY, wz * 1.0,
+                        blocks.getTileIndex(bid, 1), c, c, c, c, jhooth);
+                }
+
+                // +Z
+                if ((nbPZ == 0) || (isBlockOpaque(nbPZ) == 0 && nbPZ != bid)) {
+                    let s = math.floor(255.0 * fastLightNb(w, lgts, lPX, lNX, lPZ, lNZ, baseX, baseZ, lx, ly, lz + 1, skyMult) * 0.88);
+                    let c = packColor(s, s, s, alpha);
+                    emitQuadXYZ(vb, ib,
+                        wx * 1.0, topY, wz + 1.0, wx + 1.0, topY, wz + 1.0,
+                        wx + 1.0, botY, wz + 1.0, wx * 1.0, botY, wz + 1.0,
+                        blocks.getTileIndex(bid, 2), c, c, c, c, jhooth);
+                }
+
+                // -Z
+                if ((nbNZ == 0) || (isBlockOpaque(nbNZ) == 0 && nbNZ != bid)) {
+                    let s = math.floor(255.0 * fastLightNb(w, lgts, lPX, lNX, lPZ, lNZ, baseX, baseZ, lx, ly, lz - 1, skyMult) * 0.88);
+                    let c = packColor(s, s, s, alpha);
+                    emitQuadXYZ(vb, ib,
+                        wx + 1.0, topY, wz * 1.0, wx * 1.0, topY, wz * 1.0,
+                        wx * 1.0, botY, wz * 1.0, wx + 1.0, botY, wz * 1.0,
+                        blocks.getTileIndex(bid, 3), c, c, c, c, jhooth);
+                }
+
+                // +X
+                if ((nbPX == 0) || (isBlockOpaque(nbPX) == 0 && nbPX != bid)) {
+                    let s = math.floor(255.0 * fastLightNb(w, lgts, lPX, lNX, lPZ, lNZ, baseX, baseZ, lx + 1, ly, lz, skyMult) * 0.78);
+                    let c = packColor(s, s, s, alpha);
+                    emitQuadXYZ(vb, ib,
+                        wx + 1.0, topY, wz + 1.0, wx + 1.0, topY, wz * 1.0,
+                        wx + 1.0, botY, wz * 1.0, wx + 1.0, botY, wz + 1.0,
+                        blocks.getTileIndex(bid, 4), c, c, c, c, jhooth);
+                }
+
+                // -X
+                if ((nbNX == 0) || (isBlockOpaque(nbNX) == 0 && nbNX != bid)) {
+                    let s = math.floor(255.0 * fastLightNb(w, lgts, lPX, lNX, lPZ, lNZ, baseX, baseZ, lx - 1, ly, lz, skyMult) * 0.78);
+                    let c = packColor(s, s, s, alpha);
+                    emitQuadXYZ(vb, ib,
+                        wx * 1.0, topY, wz * 1.0, wx * 1.0, topY, wz + 1.0,
+                        wx * 1.0, botY, wz + 1.0, wx * 1.0, botY, wz * 1.0,
+                        blocks.getTileIndex(bid, 5), c, c, c, c, jhooth);
+                }
+            }
+        }
+    }
+    return {"vb0": vb0, "ib0": ib0, "vb1": vb1, "ib1": ib1, "vb2": vb2, "ib2": ib2};
+}
+
+fn createTileCubeMesh(tile, r, g, b, a) {
+    let mid = egui.gfxCreateMesh();
+    let vb = bytes(0);
+    let ib = bytes(0);
+    let col = packColor(r, g, b, a);
+    let colSide = packColor(math.floor(r * 0.86), math.floor(g * 0.86), math.floor(b * 0.86), a);
+    emitQuad(vb, ib, [-0.5, 0.5,-0.5], [ 0.5, 0.5,-0.5], [ 0.5, 0.5, 0.5], [-0.5, 0.5, 0.5], tile, col, col, col, col, jhooth);
+    emitQuad(vb, ib, [-0.5,-0.5, 0.5], [ 0.5,-0.5, 0.5], [ 0.5,-0.5,-0.5], [-0.5,-0.5,-0.5], tile, colSide, colSide, colSide, colSide, jhooth);
+    emitQuad(vb, ib, [-0.5, 0.5, 0.5], [ 0.5, 0.5, 0.5], [ 0.5,-0.5, 0.5], [-0.5,-0.5, 0.5], tile, col, col, col, col, jhooth);
+    emitQuad(vb, ib, [ 0.5, 0.5,-0.5], [-0.5, 0.5,-0.5], [-0.5,-0.5,-0.5], [ 0.5,-0.5,-0.5], tile, colSide, colSide, colSide, colSide, jhooth);
+    emitQuad(vb, ib, [ 0.5, 0.5, 0.5], [ 0.5, 0.5,-0.5], [ 0.5,-0.5,-0.5], [ 0.5,-0.5, 0.5], tile, colSide, colSide, colSide, colSide, jhooth);
+    emitQuad(vb, ib, [-0.5, 0.5,-0.5], [-0.5, 0.5, 0.5], [-0.5,-0.5, 0.5], [-0.5,-0.5,-0.5], tile, colSide, colSide, colSide, colSide, jhooth);
+    egui.gfxSetMesh(mid, vb, ib);
+    return mid;
+}
+
+fn createUnitCubeMesh() {
+    return createTileCubeMesh(28, 255, 255, 255, 255);
+}
+
+fn createOutlineCubeMesh() {
+    // Uses crack atlas tile 10 (thin border frame) tinted dark charcoal for crisp Minecraft block outline
+    return createTileCubeMesh(10, 28, 28, 28, 210);
+}
+
+fn setCrackCubeStage(mid, stage) {
+    let st = (stage < 0) ? 0 : ((stage > 9) ? 9 : stage);
+    let vb = bytes(0);
+    let ib = bytes(0);
+    let col = packColor(255, 255, 255, 210);
+    emitQuad(vb, ib, [-0.5, 0.5,-0.5], [ 0.5, 0.5,-0.5], [ 0.5, 0.5, 0.5], [-0.5, 0.5, 0.5], st, col, col, col, col, jhooth);
+    emitQuad(vb, ib, [-0.5,-0.5, 0.5], [ 0.5,-0.5, 0.5], [ 0.5,-0.5,-0.5], [-0.5,-0.5,-0.5], st, col, col, col, col, jhooth);
+    emitQuad(vb, ib, [-0.5, 0.5, 0.5], [ 0.5, 0.5, 0.5], [ 0.5,-0.5, 0.5], [-0.5,-0.5, 0.5], st, col, col, col, col, jhooth);
+    emitQuad(vb, ib, [ 0.5, 0.5,-0.5], [-0.5, 0.5,-0.5], [-0.5,-0.5,-0.5], [ 0.5,-0.5,-0.5], st, col, col, col, col, jhooth);
+    emitQuad(vb, ib, [ 0.5, 0.5, 0.5], [ 0.5, 0.5,-0.5], [ 0.5,-0.5,-0.5], [ 0.5,-0.5, 0.5], st, col, col, col, col, jhooth);
+    emitQuad(vb, ib, [-0.5, 0.5,-0.5], [-0.5, 0.5, 0.5], [-0.5,-0.5, 0.5], [-0.5,-0.5,-0.5], st, col, col, col, col, jhooth);
+    egui.gfxSetMesh(mid, vb, ib);
+}
+
+fn createColoredQuadMesh(tile, r, g, b, a) {
+    let mid = egui.gfxCreateMesh();
+    let vb = bytes(0);
+    let ib = bytes(0);
+    let col = packColor(r, g, b, a);
+    emitQuad(vb, ib, [-0.5, 0.5, 0.0], [ 0.5, 0.5, 0.0], [ 0.5, -0.5, 0.0], [-0.5, -0.5, 0.0], tile, col, col, col, col, jhooth);
+    emitQuad(vb, ib, [ 0.5, 0.5, 0.0], [-0.5, 0.5, 0.0], [-0.5, -0.5, 0.0], [ 0.5, -0.5, 0.0], tile, col, col, col, col, jhooth);
+    egui.gfxSetMesh(mid, vb, ib);
+    return mid;
+}
+
+fn createMobPartMesh(sx, sy, sz, tile, r, g, b, a) {
+    let mid = egui.gfxCreateMesh();
+    let vb = bytes(0);
+    let ib = bytes(0);
+    let hx = sx * 0.5;
+    let hy = sy * 0.5;
+    let hz = sz * 0.5;
+    let col = packColor(r, g, b, a);
+    let colSide = packColor(math.floor(r * 0.86), math.floor(g * 0.86), math.floor(b * 0.86), a);
+    let colBot = packColor(math.floor(r * 0.70), math.floor(g * 0.70), math.floor(b * 0.70), a);
+    emitQuad(vb, ib, [-hx,  hy, -hz], [ hx,  hy, -hz], [ hx,  hy,  hz], [-hx,  hy,  hz], tile, col, col, col, col, jhooth);
+    emitQuad(vb, ib, [-hx, -hy,  hz], [ hx, -hy,  hz], [ hx, -hy, -hz], [-hx, -hy, -hz], tile, colBot, colBot, colBot, colBot, jhooth);
+    emitQuad(vb, ib, [-hx,  hy,  hz], [ hx,  hy,  hz], [ hx, -hy,  hz], [-hx, -hy,  hz], tile, col, col, col, col, jhooth);
+    emitQuad(vb, ib, [ hx,  hy, -hz], [-hx,  hy, -hz], [-hx, -hy, -hz], [ hx, -hy, -hz], tile, colSide, colSide, colSide, colSide, jhooth);
+    emitQuad(vb, ib, [ hx,  hy,  hz], [ hx,  hy, -hz], [ hx, -hy, -hz], [ hx, -hy,  hz], tile, colSide, colSide, colSide, colSide, jhooth);
+    emitQuad(vb, ib, [-hx,  hy, -hz], [-hx,  hy,  hz], [-hx, -hy,  hz], [-hx, -hy, -hz], tile, colSide, colSide, colSide, colSide, jhooth);
+    egui.gfxSetMesh(mid, vb, ib);
+    return mid;
+}
+
+fn createBlockItemMesh(bid) {
+    let mid = egui.gfxCreateMesh();
+    let vb = bytes(0);
+    let ib = bytes(0);
+    emitBox(vb, ib, -0.5, -0.5, -0.5, 0.5, 0.5, 0.5, bid, 1.0, 255);
+    egui.gfxSetMesh(mid, vb, ib);
+    return mid;
+}

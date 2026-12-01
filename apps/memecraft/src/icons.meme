@@ -1,0 +1,485 @@
+// apps/memecraft/src/icons.meme
+// 100% Procedural Minecraft GUI Widgets, Isometric Block Cubes, Pixel-Art Items/Tools, & HUD Sprites
+
+import "math";
+import "./blocks.meme" as blocks;
+
+fn hitRect(mx, my, x, y, w, h) {
+    return mx >= x && mx <= (x + w) && my >= y && my <= (y + h);
+}
+
+fn drawShadowText(p, x, y, txt, sz, col, weight) {
+    let off = (sz >= 22) ? 2.5 : 1.5;
+    p.text(x + off, y + off, txt, sz, "#1e1e1e", weight, sach, 0.92);
+    p.text(x, y, txt, sz, col, weight, sach, 1.0);
+}
+
+fn drawCenteredText(p, cx, y, txt, sz, col, weight) {
+    // Approximate monospace/sans width cleanly
+    let estW = txt.length() * sz * 0.54;
+    drawShadowText(p, cx - estW * 0.5, y, txt, sz, col, weight);
+}
+
+// Minecraft-style raised container (#c6c6c6 body, white top/left bevel, #555555 bottom/right bevel, black border)
+fn drawGuiPanel(p, x, y, w, h) {
+    p.rect_filled(x - 2, y - 2, w + 4, h + 4, 2, "#0d0d0d", 1.0);
+    p.rect_filled(x, y, w, h, 0, "#c6c6c6", 1.0);
+    // Top & Left highlight
+    p.rect_filled(x, y, w - 3, 3, 0, "#ffffff", 0.95);
+    p.rect_filled(x, y, 3, h - 3, 0, "#ffffff", 0.95);
+    // Bottom & Right shadow
+    p.rect_filled(x + 3, y + h - 3, w - 3, 3, 0, "#555555", 1.0);
+    p.rect_filled(x + w - 3, y + 3, 3, h - 3, 0, "#555555", 1.0);
+}
+
+// Minecraft classic beveled stone button
+fn drawStoneButton(p, x, y, w, h, label, hovered, disabled) {
+    p.rect_filled(x - 2, y - 2, w + 4, h + 4, 1, "#111111", 1.0);
+    let fillCol = disabled ? "#474747" : (hovered ? "#7986b8" : "#6e6e6e");
+    let hiCol = disabled ? "#606060" : (hovered ? "#bcc8f5" : "#a8a8a8");
+    let loCol = disabled ? "#2c2c2c" : (hovered ? "#495480" : "#3a3a3a");
+    let txtCol = disabled ? "#9e9e9e" : (hovered ? "#ffffa0" : "#ffffff");
+
+    p.rect_filled(x, y, w, h, 0, fillCol, 1.0);
+    p.rect_filled(x + 4, y + 4, w - 8, h - 8, 0, hovered ? "#717eb0" : "#666666", 0.25);
+    p.rect_filled(x, y, w - 2, 2, 0, hiCol, 1.0);
+    p.rect_filled(x, y, 2, h - 2, 0, hiCol, 1.0);
+    p.rect_filled(x + 2, y + h - 2, w - 2, 2, 0, loCol, 1.0);
+    p.rect_filled(x + w - 2, y + 2, 2, h - 2, 0, loCol, 1.0);
+
+    let fsz = (h >= 38) ? 15 : 13;
+    drawCenteredText(p, x + w * 0.5, y + (h - fsz) * 0.5 - 1.0, label, fsz, txtCol, 700);
+}
+
+// Recessed Minecraft inventory slot (#8b8b8b inner, dark top/left, white bottom/right)
+fn drawSlotBox(p, x, y, sz, hovered, activeFrame) {
+    p.rect_filled(x, y, sz, sz, 0, hovered ? "#a8b1c4" : "#8b8b8b", 1.0);
+    p.rect_filled(x, y, sz - 2, 2, 0, "#373737", 1.0);
+    p.rect_filled(x, y, 2, sz - 2, 0, "#373737", 1.0);
+    p.rect_filled(x + 2, y + sz - 2, sz - 2, 2, 0, "#ffffff", 0.92);
+    p.rect_filled(x + sz - 2, y + 2, 2, sz - 2, 0, "#ffffff", 0.92);
+    if (activeFrame) {
+        p.rect_stroke(x - 2, y - 2, sz + 4, sz + 4, 0, 2.5, "#f3f4f6", 1.0);
+        p.rect_stroke(x - 3, y - 3, sz + 6, sz + 6, 0, 1.0, "#111827", 0.9);
+    }
+}
+
+// Minecraft Pixel Heart (state: 2=full, 1=half, 0=empty) — compact polygon silhouette
+fn drawHeart(p, x, y, sz, state) {
+    let u = sz / 9.0;
+    // Black crisp silhouette (7-point heart polygon)
+    p.polygon([
+        [x + 1.5*u, y], [x + 3.8*u, y], [x + 4.5*u, y + 1.4*u],
+        [x + 5.2*u, y], [x + 7.5*u, y], [x + 9.0*u, y + 2.0*u],
+        [x + 9.0*u, y + 4.4*u], [x + 4.5*u, y + 8.3*u],
+        [x, y + 4.4*u], [x, y + 2.0*u]
+    ], "#111111", 1.0);
+    // Inner dark shadow
+    p.polygon([
+        [x + 1.8*u, y + 1.0*u], [x + 3.6*u, y + 1.0*u], [x + 4.5*u, y + 2.3*u],
+        [x + 5.4*u, y + 1.0*u], [x + 7.2*u, y + 1.0*u], [x + 8.0*u, y + 2.4*u],
+        [x + 8.0*u, y + 4.1*u], [x + 4.5*u, y + 7.2*u],
+        [x + 1.0*u, y + 4.1*u], [x + 1.0*u, y + 2.4*u]
+    ], "#331418", 0.92);
+    if (state >= 1) {
+        p.polygon([
+            [x + 1.8*u, y + 1.0*u], [x + 3.6*u, y + 1.0*u], [x + 4.5*u, y + 2.3*u],
+            [x + 4.5*u, y + 7.2*u], [x + 1.0*u, y + 4.1*u], [x + 1.0*u, y + 2.4*u]
+        ], "#e11d2a", 1.0);
+        p.rect_filled(x + 1.5*u, y + 1.5*u, u, u, 0, "#fca5a5", 1.0);
+    }
+    if (state >= 2) {
+        p.polygon([
+            [x + 4.5*u, y + 2.3*u], [x + 5.4*u, y + 1.0*u], [x + 7.2*u, y + 1.0*u],
+            [x + 8.0*u, y + 2.4*u], [x + 8.0*u, y + 4.1*u], [x + 4.5*u, y + 7.2*u]
+        ], "#dc2626", 1.0);
+    }
+}
+
+// Minecraft Pixel Food Drumstick (state: 2=full, 1=half, 0=empty)
+fn drawFood(p, x, y, sz, state) {
+    let u = sz / 9.0;
+    // Empty container outline
+    p.rect_filled(x + 2 * u, y + 2 * u, 5 * u, 4 * u, 1, "#1e120a", 0.85);
+    p.rect_filled(x + u,     y + 6 * u, 2 * u, 2 * u, 0, "#1e120a", 0.85);
+    if (state >= 1) {
+        // Meat body
+        p.rect_filled(x + 2.5 * u, y + 2.5 * u, (state >= 2) ? (4.5 * u) : (2.4 * u), 3.3 * u, 1, "#c87436", 1.0);
+        p.rect_filled(x + 3.0 * u, y + 2.8 * u, 1.5 * u, 1.2 * u, 0, "#f5b878", 0.95);
+        // Bone tip
+        p.rect_filled(x + 1.2 * u, y + 5.8 * u, 1.6 * u, 1.6 * u, 0, "#f3ead8", 1.0);
+    }
+}
+
+fn drawBubble(p, x, y, sz) {
+    let u = sz / 8.0;
+    p.circle_filled(x + sz * 0.5, y + sz * 0.5, sz * 0.44, "#38bdf8", 0.85);
+    p.circle_stroke(x + sz * 0.5, y + sz * 0.5, sz * 0.44, 1.3, "#0c4a6e", 0.95);
+    p.rect_filled(x + 2 * u, y + 2 * u, 2 * u, 2 * u, 0, "#e0f2fe", 0.95);
+}
+
+// Draw 3D Isometric Voxel Cube icon inside [x, y, sz, sz]
+fn drawIsoCube(p, x, y, sz, topC, leftC, rightC, fringeGreen, alpha) {
+    let pad = sz * 0.10;
+    let cx = x + sz * 0.5;
+    let cy = y + sz * 0.5;
+    let rx = (sz * 0.5) - pad;
+    let ryTop = rx * 0.46;
+    let hBody = rx * 0.88;
+    let yTop = y + pad;
+    let yMidTop = yTop + ryTop * 2.0;
+    let yMidBot = yMidTop + hBody;
+    let yLeftBot = yTop + ryTop + hBody;
+
+    // Top diamond
+    p.polygon([
+        [cx, yTop],
+        [cx + rx, yTop + ryTop],
+        [cx, yMidTop],
+        [cx - rx, yTop + ryTop]
+    ], topC, alpha);
+
+    // Left sunlit face
+    p.polygon([
+        [cx - rx, yTop + ryTop],
+        [cx, yMidTop],
+        [cx, yMidBot],
+        [cx - rx, yLeftBot]
+    ], leftC, alpha);
+
+    // Right shaded face
+    p.polygon([
+        [cx, yMidTop],
+        [cx + rx, yTop + ryTop],
+        [cx + rx, yLeftBot],
+        [cx, yMidBot]
+    ], rightC, alpha);
+
+    if (fringeGreen != "") {
+        p.polygon([
+            [cx - rx, yTop + ryTop],
+            [cx, yMidTop],
+            [cx, yMidTop + hBody * 0.28],
+            [cx - rx, yTop + ryTop + hBody * 0.28]
+        ], fringeGreen, alpha);
+        p.polygon([
+            [cx, yMidTop],
+            [cx + rx, yTop + ryTop],
+            [cx + rx, yTop + ryTop + hBody * 0.28],
+            [cx, yMidTop + hBody * 0.28]
+        ], fringeGreen, alpha * 0.88);
+    }
+
+    // Crisp outer cube edge outline
+    p.polyline([
+        [cx, yTop], [cx + rx, yTop + ryTop], [cx + rx, yLeftBot],
+        [cx, yMidBot], [cx - rx, yLeftBot], [cx - rx, yTop + ryTop], [cx, yTop]
+    ], 1.1, "#1e1e1e", alpha * 0.72);
+}
+
+// Draw authentic procedural block cube OR pixel-art tool/item sprite in [x, y, sz, sz]
+fn drawItemSprite(p, id, x, y, sz) {
+    if (id <= 0) { return; }
+
+    // Voxel Blocks
+    if (id == blocks.BLOCK_GRASS) {
+        drawIsoCube(p, x, y, sz, "#5fb342", "#8a603e", "#6d4b2f", "#539d39", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_DIRT) {
+        drawIsoCube(p, x, y, sz, "#8d6240", "#7c5537", "#62422a", "", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_STONE) {
+        drawIsoCube(p, x, y, sz, "#94979c", "#808388", "#66696e", "", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_COBBLESTONE) {
+        drawIsoCube(p, x, y, sz, "#888a8f", "#73757a", "#585a5e", "", 1.0);
+        p.rect_filled(x + sz * 0.34, y + sz * 0.56, sz * 0.10, sz * 0.08, 0, "#47484c", 1.0);
+        p.rect_filled(x + sz * 0.58, y + sz * 0.62, sz * 0.11, sz * 0.08, 0, "#9fa1a6", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_OAK_LOG) {
+        drawIsoCube(p, x, y, sz, "#b68c58", "#704d2d", "#563a21", "", 1.0);
+        p.rect_filled(x + sz * 0.42, y + sz * 0.22, sz * 0.16, sz * 0.10, 0, "#8f693e", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_OAK_LEAVES) {
+        drawIsoCube(p, x, y, sz, "#4da635", "#3f8d2b", "#317021", "", 0.96);
+        p.rect_filled(x + sz * 0.36, y + sz * 0.54, sz * 0.09, sz * 0.09, 0, "#245717", 0.9);
+        p.rect_filled(x + sz * 0.58, y + sz * 0.64, sz * 0.09, sz * 0.09, 0, "#6bc452", 0.9);
+        return;
+    }
+    if (id == blocks.BLOCK_OAK_PLANKS) {
+        drawIsoCube(p, x, y, sz, "#c6995b", "#b2874c", "#926c3b", "", 1.0);
+        p.line(x + sz * 0.22, y + sz * 0.54, x + sz * 0.48, y + sz * 0.68, 1.0, "#6d4e27", 0.8);
+        return;
+    }
+    if (id == blocks.BLOCK_SAND) {
+        drawIsoCube(p, x, y, sz, "#e5d59c", "#d8c68a", "#bda96f", "", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_GLASS) {
+        drawIsoCube(p, x, y, sz, "#bae6fd", "#93c5fd", "#7dd3fc", "", 0.58);
+        p.line(x + sz * 0.34, y + sz * 0.28, x + sz * 0.58, y + sz * 0.40, 1.4, "#ffffff", 0.9);
+        return;
+    }
+    if (id == blocks.BLOCK_WATER) {
+        drawIsoCube(p, x, y, sz, "#3b82f6", "#2563eb", "#1d4ed8", "", 0.80);
+        return;
+    }
+    if (id == blocks.BLOCK_COAL_ORE) {
+        drawIsoCube(p, x, y, sz, "#8d9096", "#7a7d82", "#626468", "", 1.0);
+        p.rect_filled(x + sz * 0.30, y + sz * 0.54, sz * 0.11, sz * 0.10, 0, "#1c1917", 1.0);
+        p.rect_filled(x + sz * 0.56, y + sz * 0.62, sz * 0.11, sz * 0.10, 0, "#1c1917", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_IRON_ORE) {
+        drawIsoCube(p, x, y, sz, "#8d9096", "#7a7d82", "#626468", "", 1.0);
+        p.rect_filled(x + sz * 0.30, y + sz * 0.54, sz * 0.11, sz * 0.09, 0, "#e2baa0", 1.0);
+        p.rect_filled(x + sz * 0.56, y + sz * 0.62, sz * 0.11, sz * 0.09, 0, "#e2baa0", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_DIAMOND_ORE) {
+        drawIsoCube(p, x, y, sz, "#8d9096", "#7a7d82", "#626468", "", 1.0);
+        p.rect_filled(x + sz * 0.30, y + sz * 0.54, sz * 0.11, sz * 0.10, 0, "#22d3ee", 1.0);
+        p.rect_filled(x + sz * 0.56, y + sz * 0.62, sz * 0.11, sz * 0.10, 0, "#67e8f9", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_CRAFTING_TABLE) {
+        drawIsoCube(p, x, y, sz, "#d2a062", "#9e6b3b", "#7c522c", "", 1.0);
+        p.rect_filled(x + sz * 0.40, y + sz * 0.24, sz * 0.20, sz * 0.12, 0, "#5c3b1e", 0.9);
+        return;
+    }
+    if (id == blocks.BLOCK_FURNACE) {
+        drawIsoCube(p, x, y, sz, "#8f9296", "#797c80", "#5a5d61", "", 1.0);
+        p.rect_filled(x + sz * 0.56, y + sz * 0.56, sz * 0.15, sz * 0.15, 0, "#1f2937", 1.0);
+        p.rect_filled(x + sz * 0.58, y + sz * 0.64, sz * 0.11, sz * 0.06, 0, "#f97316", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_BEDROCK) {
+        drawIsoCube(p, x, y, sz, "#404247", "#303236", "#202226", "", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_LAVA) {
+        drawIsoCube(p, x, y, sz, "#fb923c", "#ea580c", "#c2410c", "", 1.0);
+        p.rect_filled(x + sz * 0.42, y + sz * 0.24, sz * 0.16, sz * 0.09, 0, "#fef08a", 0.95);
+        return;
+    }
+    if (id == blocks.BLOCK_SNOW_GRASS) {
+        drawIsoCube(p, x, y, sz, "#f1f5f9", "#8a603e", "#6d4b2f", "#e2e8f0", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_SANDSTONE) {
+        drawIsoCube(p, x, y, sz, "#dfd096", "#cebe82", "#b3a368", "", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_WOOL) {
+        drawIsoCube(p, x, y, sz, "#f3f4f6", "#e5e7eb", "#cbd5e1", "", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_BRICK) {
+        drawIsoCube(p, x, y, sz, "#b95745", "#a44737", "#853629", "", 1.0);
+        p.line(x + sz * 0.52, y + sz * 0.58, x + sz * 0.78, y + sz * 0.48, 1.0, "#e5e7eb", 0.8);
+        return;
+    }
+    if (id == blocks.BLOCK_CLAY) {
+        drawIsoCube(p, x, y, sz, "#9ea8b8", "#8d97a8", "#747e8f", "", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_CHEST) {
+        drawIsoCube(p, x, y, sz, "#b88242", "#9e6d33", "#7d5323", "", 1.0);
+        p.line(x + sz * 0.14, y + sz * 0.44, x + sz * 0.50, y + sz * 0.58, 1.4, "#3b2410", 0.9);
+        p.line(x + sz * 0.50, y + sz * 0.58, x + sz * 0.86, y + sz * 0.44, 1.4, "#3b2410", 0.9);
+        p.rect_filled(x + sz * 0.45, y + sz * 0.52, sz * 0.10, sz * 0.12, 0, "#e5e7eb", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_TNT) {
+        drawIsoCube(p, x, y, sz, "#d43c32", "#b91c1c", "#991b1b", "", 1.0);
+        p.polygon([
+            [x + sz * 0.12, y + sz * 0.46], [x + sz * 0.50, y + sz * 0.60],
+            [x + sz * 0.50, y + sz * 0.72], [x + sz * 0.12, y + sz * 0.58]
+        ], "#f8fafc", 0.96);
+        p.polygon([
+            [x + sz * 0.50, y + sz * 0.60], [x + sz * 0.88, y + sz * 0.46],
+            [x + sz * 0.88, y + sz * 0.58], [x + sz * 0.50, y + sz * 0.72]
+        ], "#e2e8f0", 0.96);
+        p.rect_filled(x + sz * 0.44, y + sz * 0.24, sz * 0.12, sz * 0.09, 0, "#262626", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_OAK_SLAB) {
+        drawIsoCube(p, x, y + sz * 0.24, sz * 0.78, "#c6995b", "#b2874c", "#926c3b", "", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_OAK_STAIRS) {
+        drawIsoCube(p, x, y + sz * 0.22, sz * 0.82, "#c6995b", "#b2874c", "#926c3b", "", 1.0);
+        drawIsoCube(p, x + sz * 0.12, y, sz * 0.62, "#d1a363", "#b88a4e", "#946d3a", "", 1.0);
+        return;
+    }
+
+    // Torch, Door & Ladder sprites
+    let u = sz / 12.0;
+    if (id == blocks.BLOCK_DOOR_CLOSED || id == blocks.BLOCK_DOOR_OPEN) {
+        p.rect_filled(x + 3.0 * u, y + 1.2 * u, 6.0 * u, 9.6 * u, 0, "#7c4d24", 1.0);
+        p.rect_filled(x + 3.6 * u, y + 1.8 * u, 4.8 * u, 8.4 * u, 0, "#b47842", 1.0);
+        p.rect_filled(x + 4.2 * u, y + 2.4 * u, 1.5 * u, 1.8 * u, 0, "#38bdf8", 0.35);
+        p.rect_filled(x + 6.3 * u, y + 2.4 * u, 1.5 * u, 1.8 * u, 0, "#38bdf8", 0.35);
+        p.rect_filled(x + 7.5 * u, y + 5.6 * u, 1.0 * u, 1.0 * u, 0, "#1f2937", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_LADDER) {
+        p.rect_filled(x + 2.4 * u, y + 1.2 * u, 1.4 * u, 9.6 * u, 0, "#784922", 1.0);
+        p.rect_filled(x + 8.2 * u, y + 1.2 * u, 1.4 * u, 9.6 * u, 0, "#784922", 1.0);
+        p.rect_filled(x + 2.4 * u, y + 2.5 * u, 7.2 * u, 1.2 * u, 0, "#b47842", 1.0);
+        p.rect_filled(x + 2.4 * u, y + 5.2 * u, 7.2 * u, 1.2 * u, 0, "#b47842", 1.0);
+        p.rect_filled(x + 2.4 * u, y + 7.9 * u, 7.2 * u, 1.2 * u, 0, "#b47842", 1.0);
+        return;
+    }
+    if (id == blocks.BLOCK_TORCH) {
+        p.rect_filled(x + 5 * u, y + 4.5 * u, 2.0 * u, 6.2 * u, 0, "#855228", 1.0);
+        p.rect_filled(x + 4.4 * u, y + 2.2 * u, 3.2 * u, 2.5 * u, 0, "#f97316", 1.0);
+        p.rect_filled(x + 5.0 * u, y + 1.5 * u, 2.0 * u, 2.0 * u, 0, "#fde047", 1.0);
+        return;
+    }
+
+    // Non-placeable Items & Tools (ID >= 32)
+    if (id == blocks.ITEM_STICK) {
+        p.line(x + 2.5 * u, y + 9.5 * u, x + 9.5 * u, y + 2.5 * u, 2.8, "#784922", 1.0);
+        p.line(x + 2.5 * u, y + 9.5 * u, x + 9.5 * u, y + 2.5 * u, 1.4, "#b47842", 1.0);
+        return;
+    }
+    if (id == blocks.ITEM_COAL) {
+        p.polygon([
+            [x + 6 * u, y + 2.5 * u], [x + 9.2 * u, y + 5 * u],
+            [x + 8 * u, y + 9 * u], [x + 4 * u, y + 9.2 * u], [x + 2.6 * u, y + 5.6 * u]
+        ], "#1f2937", 1.0);
+        p.rect_filled(x + 4.5 * u, y + 4 * u, 2 * u, 1.6 * u, 0, "#4b5563", 0.9);
+        return;
+    }
+    if (id == blocks.ITEM_IRON_INGOT) {
+        p.polygon([
+            [x + 2 * u, y + 6.5 * u], [x + 6.5 * u, y + 3 * u],
+            [x + 10 * u, y + 5 * u], [x + 5.5 * u, y + 8.8 * u]
+        ], "#e5e7eb", 1.0);
+        p.polygon([
+            [x + 2 * u, y + 6.5 * u], [x + 5.5 * u, y + 8.8 * u],
+            [x + 5.5 * u, y + 9.8 * u], [x + 2 * u, y + 7.6 * u]
+        ], "#9ca3af", 1.0);
+        return;
+    }
+    if (id == blocks.ITEM_DIAMOND) {
+        p.polygon([
+            [x + 6 * u, y + 2 * u], [x + 9.5 * u, y + 5 * u],
+            [x + 6 * u, y + 10 * u], [x + 2.5 * u, y + 5 * u]
+        ], "#22d3ee", 1.0);
+        p.polygon([
+            [x + 6 * u, y + 2.8 * u], [x + 7.8 * u, y + 5 * u], [x + 6 * u, y + 6.4 * u], [x + 4.2 * u, y + 5 * u]
+        ], "#a5f3fc", 0.95);
+        return;
+    }
+    if (id == blocks.ITEM_RAW_PORK || id == blocks.ITEM_COOKED_PORK) {
+        let colM = (id == blocks.ITEM_RAW_PORK) ? "#f472b6" : "#a16207";
+        let colF = (id == blocks.ITEM_RAW_PORK) ? "#fbcfe8" : "#d97706";
+        p.polygon([
+            [x + 2.5 * u, y + 7 * u], [x + 5 * u, y + 3 * u],
+            [x + 9.5 * u, y + 4 * u], [x + 7.8 * u, y + 8.8 * u]
+        ], colM, 1.0);
+        p.rect_filled(x + 4.5 * u, y + 5.0 * u, 3 * u, 1.5 * u, 0, colF, 0.9);
+        return;
+    }
+    if (id == blocks.ITEM_APPLE) {
+        p.circle_filled(x + 6 * u, y + 6.8 * u, 3.2 * u, "#dc2626", 1.0);
+        p.rect_filled(x + 4.2 * u, y + 4.8 * u, 1.4 * u, 1.4 * u, 0, "#fca5a5", 0.9);
+        p.rect_filled(x + 5.6 * u, y + 2.4 * u, 0.9 * u, 1.8 * u, 0, "#78350f", 1.0);
+        p.rect_filled(x + 6.5 * u, y + 2.6 * u, 1.8 * u, 1.1 * u, 0, "#22c55e", 1.0);
+        return;
+    }
+
+    // Pickaxes
+    if (id == blocks.ITEM_WOOD_PICK || id == blocks.ITEM_STONE_PICK || id == blocks.ITEM_IRON_PICK) {
+        let headC = (id == blocks.ITEM_WOOD_PICK) ? "#9c6b3b" : ((id == blocks.ITEM_STONE_PICK) ? "#9ca3af" : "#e5e7eb");
+        p.line(x + 2.5 * u, y + 9.5 * u, x + 8.5 * u, y + 3.5 * u, 2.2, "#784922", 1.0);
+        p.polyline([
+            [x + 3.5 * u, y + 2.2 * u], [x + 8.4 * u, y + 3.2 * u], [x + 9.6 * u, y + 8.2 * u]
+        ], 2.8, headC, 1.0);
+        return;
+    }
+    // Axe
+    if (id == blocks.ITEM_WOOD_AXE) {
+        p.line(x + 2.5 * u, y + 9.5 * u, x + 8.5 * u, y + 3.5 * u, 2.2, "#784922", 1.0);
+        p.polygon([
+            [x + 5.0 * u, y + 2.0 * u], [x + 9.4 * u, y + 2.8 * u],
+            [x + 9.4 * u, y + 6.2 * u], [x + 6.4 * u, y + 5.0 * u]
+        ], "#b47842", 1.0);
+        return;
+    }
+    // Shovel
+    if (id == blocks.ITEM_WOOD_SHOVEL) {
+        p.line(x + 2.5 * u, y + 9.5 * u, x + 7.2 * u, y + 4.8 * u, 2.2, "#784922", 1.0);
+        p.polygon([
+            [x + 6.0 * u, y + 4.2 * u], [x + 8.5 * u, y + 1.8 * u],
+            [x + 10.2 * u, y + 3.5 * u], [x + 7.8 * u, y + 6.0 * u]
+        ], "#b47842", 1.0);
+        return;
+    }
+    // Swords
+    if (id == blocks.ITEM_WOOD_SWORD || id == blocks.ITEM_STONE_SWORD || id == blocks.ITEM_IRON_SWORD) {
+        let bladeC = (id == blocks.ITEM_WOOD_SWORD) ? "#b47842" : ((id == blocks.ITEM_STONE_SWORD) ? "#9ca3af" : "#e5e7eb");
+        p.line(x + 2.4 * u, y + 9.6 * u, x + 4.6 * u, y + 7.4 * u, 2.2, "#784922", 1.0);
+        p.line(x + 3.2 * u, y + 6.0 * u, x + 6.0 * u, y + 8.8 * u, 2.2, "#5c3b1e", 1.0);
+        p.line(x + 4.6 * u, y + 7.4 * u, x + 9.6 * u, y + 2.4 * u, 2.8, bladeC, 1.0);
+        return;
+    }
+}
+
+fn drawDurabilityBar(p, x, y, sz, dur, maxDur) {
+    if (maxDur <= 0 || dur >= maxDur || dur < 0) { return; }
+    let barW = sz - 6.0;
+    if (barW <= 2.0) { return; }
+    let frac = math.clamp((dur * 1.0) / (maxDur * 1.0), 0.0, 1.0);
+    let fillW = math.max((dur > 0) ? 1.5 : 0.0, barW * frac);
+    let col = (frac > 0.5) ? "#22c55e" : ((frac > 0.2) ? "#facc15" : "#ef4444");
+    p.rect_filled(x + 3.0, y + sz - 5.0, barW, 3.0, 0, "#111111", 0.92);
+    if (fillW > 0.0) {
+        p.rect_filled(x + 3.0, y + sz - 4.5, fillW, 2.0, 0, col, 1.0);
+    }
+}
+
+// Clean graphic touch icons (no "BRK"/"PLC"/"JMP" text labels)
+fn drawTouchIconPickaxe(p, x, y, sz) {
+    let u = sz / 12.0;
+    p.line(x + 2.6 * u, y + 9.4 * u, x + 8.4 * u, y + 3.6 * u, 2.5, "#f8fafc", 0.95);
+    p.polyline([[x + 3.8 * u, y + 2.4 * u], [x + 8.4 * u, y + 3.4 * u], [x + 9.6 * u, y + 8.0 * u]], 2.8, "#e2e8f0", 0.95);
+}
+
+fn drawTouchIconBlock(p, x, y, sz) {
+    drawIsoCube(p, x + sz * 0.14, y + sz * 0.14, sz * 0.72, "#f8fafc", "#cbd5e1", "#94a3b8", "", 0.92);
+}
+
+fn drawTouchIconArrow(p, x, y, sz, isDown) {
+    let cx = x + sz * 0.5;
+    let cy = y + sz * 0.5;
+    let s = sz * 0.24;
+    if (isDown) {
+        p.polygon([[cx - s, cy - s * 0.4], [cx + s, cy - s * 0.4], [cx, cy + s * 0.85]], "#f8fafc", 0.95);
+    } else {
+        p.polygon([[cx - s, cy + s * 0.5], [cx + s, cy + s * 0.5], [cx, cy - s * 0.85]], "#f8fafc", 0.95);
+    }
+}
+
+fn drawTouchIconDots(p, x, y, sz) {
+    let cy = y + sz * 0.5;
+    let d = sz * 0.22;
+    p.rect_filled(x + sz * 0.5 - d - 2, cy - 2, 4, 4, 0, "#f8fafc", 0.95);
+    p.rect_filled(x + sz * 0.5 - 2,     cy - 2, 4, 4, 0, "#f8fafc", 0.95);
+    p.rect_filled(x + sz * 0.5 + d - 2, cy - 2, 4, 4, 0, "#f8fafc", 0.95);
+}
+
+fn drawTouchIconPause(p, x, y, sz) {
+    let h = sz * 0.46;
+    let w = sz * 0.13;
+    let y0 = y + (sz - h) * 0.5;
+    p.rect_filled(x + sz * 0.34, y0, w, h, 0, "#f8fafc", 0.95);
+    p.rect_filled(x + sz * 0.54, y0, w, h, 0, "#f8fafc", 0.95);
+}

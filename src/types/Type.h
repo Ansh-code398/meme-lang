@@ -193,10 +193,15 @@ public:
         return t;
     }
     static std::shared_ptr<Type> fromTypeName(const std::string &name) {
-        if (name == "ank" || name == "int" || name == "i64" || name == "long") return Type::Ank();
-        if (name == "point" || name == "float" || name == "double" || name == "f64") return Type::Point();
-        if (name == "bol" || name == "str" || name == "string") return Type::Bol();
-        if (name == "sach" || name == "bool") return Type::Sach();
+        if (name == "ank" || name == "int" || name == "i64" || name == "long" || name == "bada_ank") return Type::Ank();
+        if (name == "int32" || name == "ank32" || name == "i32") return Type::Int32();
+        if (name == "byte" || name == "chota_ank" || name == "u8") return Type::Byte();
+        if (name == "float32" || name == "f32") return Type::Float32();
+        if (name == "point" || name == "float" || name == "double" || name == "f64" || name == "dashamlav") return Type::Point();
+        if (name == "char" || name == "akshar") return Type::Char();
+        if (name == "bytes" || name == "kaccha_data" || name == "bytearray") return Type::Bytes();
+        if (name == "bol" || name == "str" || name == "string" || name == "shabd") return Type::Bol();
+        if (name == "sach" || name == "bool" || name == "faisla") return Type::Sach();
         if (name == "nalla" || name == "void" || name == "null") return Type::Nalla();
         if (name == "any") return Type::Any();
         return Type::Class(name);

@@ -1,0 +1,121 @@
+// apps/memecraft/src/noise.meme
+// Deterministic integer-hashed 2D & 3D smooth value noise + FBM + text/numeric seed parser
+
+import "math";
+
+fn hash2(ix, iz, seed) {
+    let h = ((ix * 374761393) ^ (iz * 668265263) ^ (seed * 1442695041)) & 2147483647;
+    h = ((h ^ (h >> 13)) * 1274126177) & 2147483647;
+    h = h ^ (h >> 16);
+    return (h & 65535) / 65535.0;
+}
+
+fn hash3(ix, iy, iz, seed) {
+    let h = ((ix * 374761393) ^ (iy * 982451653) ^ (iz * 668265263) ^ (seed * 1442695041)) & 2147483647;
+    h = ((h ^ (h >> 13)) * 1274126177) & 2147483647;
+    h = h ^ (h >> 16);
+    return (h & 65535) / 65535.0;
+}
+
+fn fade(t) {
+    return t * t * (3.0 - 2.0 * t);
+}
+
+fn lerp(a, b, t) {
+    return a + (b - a) * t;
+}
+
+fn valueNoise2(x, z, seed) {
+    let ix = math.floor(x);
+    let iz = math.floor(z);
+    let fx = fade(x - ix);
+    let fz = fade(z - iz);
+    let n00 = hash2(ix, iz, seed);
+    let n10 = hash2(ix + 1, iz, seed);
+    let n01 = hash2(ix, iz + 1, seed);
+    let n11 = hash2(ix + 1, iz + 1, seed);
+    return lerp(lerp(n00, n10, fx), lerp(n01, n11, fx), fz);
+}
+
+fn fbm2(x, z, seed, octaves) {
+    let amp = 0.5;
+    let freq = 1.0;
+    let sum = 0.0;
+    let norm = 0.0;
+    for o in 0..octaves {
+        sum = sum + valueNoise2(x * freq, z * freq, seed + o * 1013) * amp;
+        norm = norm + amp;
+        amp = amp * 0.5;
+        freq = freq * 2.02;
+    }
+    if (norm <= 0.0) { return 0.5; }
+    return sum / norm;
+}
+
+fn valueNoise3(x, y, z, seed) {
+    let ix = math.floor(x);
+    let iy = math.floor(y);
+    let iz = math.floor(z);
+    let fx = fade(x - ix);
+    let fy = fade(y - iy);
+    let fz = fade(z - iz);
+
+    let c000 = hash3(ix, iy, iz, seed);
+    let c100 = hash3(ix + 1, iy, iz, seed);
+    let c010 = hash3(ix, iy + 1, iz, seed);
+    let c110 = hash3(ix + 1, iy + 1, iz, seed);
+    let c001 = hash3(ix, iy, iz + 1, seed);
+    let c101 = hash3(ix + 1, iy, iz + 1, seed);
+    let c011 = hash3(ix, iy + 1, iz + 1, seed);
+    let c111 = hash3(ix + 1, iy + 1, iz + 1, seed);
+
+    let y00 = lerp(c000, c100, fx);
+    let y10 = lerp(c010, c110, fx);
+    let y01 = lerp(c001, c101, fx);
+    let y11 = lerp(c011, c111, fx);
+    return lerp(lerp(y00, y10, fy), lerp(y01, y11, fy), fz);
+}
+
+fn seedFromText(txt) {
+    if (txt == "" || txt == nalla) { return 421337; }
+    let digits = "0123456789";
+    let tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    let isNum = sach;
+    let neg = jhooth;
+    let numVal = 0;
+    let n = txt.length();
+
+    for i in 0..n {
+        let ch = txt[i];
+        if (i == 0 && ch == "-" && n > 1) {
+            neg = sach;
+            continue;
+        }
+        let d = -1;
+        for di in 0..10 {
+            if (digits[di] == ch) { d = di; }
+        }
+        if (d < 0) {
+            isNum = jhooth;
+        } else {
+            numVal = ((numVal * 10) + d) & 2147483647;
+        }
+    }
+    if (isNum) {
+        if (neg) { numVal = (2147483647 - numVal) & 2147483647; }
+        return (numVal == 0) ? 1 : numVal;
+    }
+
+    let h = 216613626;
+    for i in 0..n {
+        let ch = txt[i];
+        let code = 31 + i;
+        for ti in 0..tbl.length() {
+            if (tbl[ti] == ch) {
+                code = 32 + ti;
+            }
+        }
+        h = ((h ^ code) * 16777619) & 2147483647;
+    }
+    return (h == 0) ? 421337 : h;
+}

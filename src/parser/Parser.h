@@ -154,6 +154,22 @@ public:
     }
 };
 
+class CompoundAssignExpr : public Expr
+{
+public:
+    std::unique_ptr<Expr> target;
+    Token op;
+    std::unique_ptr<Expr> value;
+
+    CompoundAssignExpr(std::unique_ptr<Expr> target, Token op, std::unique_ptr<Expr> value, int line = 0)
+        : Expr(line), target(std::move(target)), op(op), value(std::move(value)) {}
+
+    std::string toString() const override
+    {
+        return "(" + target->toString() + " " + op.value + " " + value->toString() + ")";
+    }
+};
+
 class UnaryExpr : public Expr
 {
 public:
@@ -1579,7 +1595,7 @@ public:
     bool canStartUnaryOperand(const Token &tok) const
     {
         return tok.type == TokenType::IDENTIFIER ||
-               tok.type == TokenType::ADDRESS_OF ||
+               (tok.type == TokenType::ADDRESS_OF && tok.value != "&") ||
                tok.type == TokenType::DEREF;
     }
 
@@ -3096,6 +3112,30 @@ public:
         {
             current++; opSymbol = ">="; methodName = "__bada_barabar__";
         }
+        else if (peek().type == TokenType::BIT_NOT)
+        {
+            current++; opSymbol = "~"; methodName = "__bnot__";
+        }
+        else if (peek().type == TokenType::ADDRESS_OF && peek().value == "&")
+        {
+            current++; opSymbol = "&"; methodName = "__band__";
+        }
+        else if (peek().type == TokenType::BIT_OR)
+        {
+            current++; opSymbol = "|"; methodName = "__bor__";
+        }
+        else if (peek().type == TokenType::BIT_XOR)
+        {
+            current++; opSymbol = "^"; methodName = "__bxor__";
+        }
+        else if (peek().type == TokenType::SHL)
+        {
+            current++; opSymbol = "<<"; methodName = "__bshl__";
+        }
+        else if (peek().type == TokenType::SHR)
+        {
+            current++; opSymbol = ">>"; methodName = "__bshr__";
+        }
         else if (peek().type == TokenType::IDENTIFIER)
         {
             methodName = peek().value;
@@ -3129,6 +3169,14 @@ public:
             {
                 methodName = "__ghata__";
             }
+        }
+        else if (opSymbol == "~")
+        {
+            if (!params.empty())
+            {
+                errorAt(line, "Unary operator '~' ko koi parameter nahi chahiye!");
+            }
+            isUnary = true;
         }
 
         std::shared_ptr<Type> returnType = nullptr;
@@ -3712,7 +3760,21 @@ public:
         return expr;
     }
 
-    // Assignment expression: `x = expr` (right-associative)
+    static bool isCompoundAssignToken(TokenType t)
+    {
+        return t == TokenType::BIT_AND_ASSIGN ||
+               t == TokenType::BIT_OR_ASSIGN ||
+               t == TokenType::BIT_XOR_ASSIGN ||
+               t == TokenType::SHL_ASSIGN ||
+               t == TokenType::SHR_ASSIGN ||
+               t == TokenType::PLUS_ASSIGN ||
+               t == TokenType::MINUS_ASSIGN ||
+               t == TokenType::MUL_ASSIGN ||
+               t == TokenType::DIV_ASSIGN ||
+               t == TokenType::MOD_ASSIGN;
+    }
+
+    // Assignment expression: `x = expr`, `x |= expr`, etc. (right-associative)
     // Rule: The left-hand side must be a bare identifier (not parenthesized like `(x) = 5`),
     // and assignments are disallowed inside sub-expressions, conditions, or argument lists.
     std::unique_ptr<Expr> parseAssignment()
@@ -3780,6 +3842,27 @@ public:
                 "Ye sab doglapan hai! '=' ke left side mein sirf seedha variable ya property aata hai, koi equation ya bracket nahi!");
         }
 
+        if (isCompoundAssignToken(peek().type))
+        {
+            Token op = peek();
+            current++; // consume compound assign operator
+            std::unique_ptr<Expr> value = parseAssignment();
+
+            bool validTarget = (startsWithBareIdentifier && dynamic_cast<IdentifierExpr *>(expr.get()) != nullptr) ||
+                               dynamic_cast<GetExpr *>(expr.get()) != nullptr ||
+                               dynamic_cast<ScopedAccessExpr *>(expr.get()) != nullptr ||
+                               dynamic_cast<IndexExpr *>(expr.get()) != nullptr ||
+                               dynamic_cast<DerefExpr *>(expr.get()) != nullptr;
+
+            if (validTarget)
+            {
+                return std::make_unique<CompoundAssignExpr>(std::move(expr), op, std::move(value), op.line);
+            }
+
+            errorAt(op.line,
+                "Ye sab doglapan hai! '" + op.value + "' ke left side mein sirf seedha variable, property, index, ya pointer deref aata hai!");
+        }
+
         return expr;
     }
 
@@ -3803,12 +3886,64 @@ public:
     // Logical AND: `aur`
     std::unique_ptr<Expr> parseLogicalAnd()
     {
-        std::unique_ptr<Expr> left = parseComparison();
+        std::unique_ptr<Expr> left = parseBitwiseOr();
 
         while (peek().type == TokenType::AUR)
         {
             Token op = peek();
             current++;
+
+            std::unique_ptr<Expr> right = parseBitwiseOr();
+            left = std::make_unique<BinaryExpr>(std::move(left), op, std::move(right), op.line);
+        }
+
+        return left;
+    }
+
+    // Bitwise OR: `|`
+    std::unique_ptr<Expr> parseBitwiseOr()
+    {
+        std::unique_ptr<Expr> left = parseBitwiseXor();
+
+        while (peek().type == TokenType::BIT_OR)
+        {
+            Token op = peek();
+            current++;
+
+            std::unique_ptr<Expr> right = parseBitwiseXor();
+            left = std::make_unique<BinaryExpr>(std::move(left), op, std::move(right), op.line);
+        }
+
+        return left;
+    }
+
+    // Bitwise XOR: `^`
+    std::unique_ptr<Expr> parseBitwiseXor()
+    {
+        std::unique_ptr<Expr> left = parseBitwiseAnd();
+
+        while (peek().type == TokenType::BIT_XOR)
+        {
+            Token op = peek();
+            current++;
+
+            std::unique_ptr<Expr> right = parseBitwiseAnd();
+            left = std::make_unique<BinaryExpr>(std::move(left), op, std::move(right), op.line);
+        }
+
+        return left;
+    }
+
+    // Bitwise AND: infix `&` (disambiguated from keyword aliases like `patta`/`addr` and prefix `&`)
+    std::unique_ptr<Expr> parseBitwiseAnd()
+    {
+        std::unique_ptr<Expr> left = parseComparison();
+
+        while (peek().type == TokenType::ADDRESS_OF && peek().value == "&")
+        {
+            Token rawOp = peek();
+            current++;
+            Token op{TokenType::BIT_AND, rawOp.value, rawOp.line, rawOp.column};
 
             std::unique_ptr<Expr> right = parseComparison();
             left = std::make_unique<BinaryExpr>(std::move(left), op, std::move(right), op.line);
@@ -3820,7 +3955,7 @@ public:
     // Comparison: `==`, `!=`, `<`, `>`, `<=`, `>=`
     std::unique_ptr<Expr> parseComparison()
     {
-        std::unique_ptr<Expr> left = parseExpression();
+        std::unique_ptr<Expr> left = parseShift();
 
         while (peek().type == TokenType::EQUAL ||
                peek().type == TokenType::NOT_EQUAL ||
@@ -3828,6 +3963,24 @@ public:
                peek().type == TokenType::GREATER_THAN ||
                peek().type == TokenType::LESS_THAN_EQUAL ||
                peek().type == TokenType::GREATER_THAN_EQUAL)
+        {
+            Token op = peek();
+            current++;
+
+            std::unique_ptr<Expr> right = parseShift();
+            left = std::make_unique<BinaryExpr>(std::move(left), op, std::move(right), op.line);
+        }
+
+        return left;
+    }
+
+    // Bitwise Shift: `<<`, `>>`
+    std::unique_ptr<Expr> parseShift()
+    {
+        std::unique_ptr<Expr> left = parseExpression();
+
+        while (peek().type == TokenType::SHL ||
+               peek().type == TokenType::SHR)
         {
             Token op = peek();
             current++;
@@ -3876,11 +4029,12 @@ public:
         return left;
     }
 
-    // Unary prefix: `!`, `-`, `udhaar`, `udhaar_badal`, `nakal` (right-associative, calls parseCall() below it)
+    // Unary prefix: `!`, `-`, `~`, `udhaar`, `udhaar_badal`, `nakal` (right-associative, calls parseCall() below it)
     std::unique_ptr<Expr> parseUnary()
     {
         if (peek().type == TokenType::NOT ||
-            peek().type == TokenType::MINUS)
+            peek().type == TokenType::MINUS ||
+            peek().type == TokenType::BIT_NOT)
         {
             Token op = peek();
             current++;

@@ -1,0 +1,627 @@
+// apps/memecraft/src/world.meme
+// Infinite streaming (cx, cz) 16x96x16 voxel world generator, cross-chunk trees, RLE deltas & lighting
+
+import "math";
+import "./blocks.meme" as blocks;
+import "./noise.meme" as noise;
+
+let CHUNK_W = 16;
+let CHUNK_H = 96;
+let CHUNK_BYTES = 24576; // 16 * 96 * 16
+let SEA_LEVEL = 16;
+
+fn floorDiv16(v) {
+    return math.floor((v * 1.0) / 16.0);
+}
+
+fn chunkKey(cx, cz) {
+    return string(cx) + "," + string(cz);
+}
+
+fn createWorld(seed) {
+    return {
+        "seed": seed,
+        "chunks": {},
+        "edited": {},
+        "editedKeys": [],
+        "editedCoords": {},
+        "chunkKeys": [],
+        "modified": 0,
+        "renderDist": 6,
+        "chests": {},
+        "needsLightRefresh": sach
+    };
+}
+
+fn getChunk(w, cx, cz) {
+    let key = chunkKey(cx, cz);
+    if (w["chunks"].has(key)) {
+        return w["chunks"][key];
+    }
+    return nalla;
+}
+
+fn hasChunkAt(w, wx, wz) {
+    let cx = floorDiv16(math.floor(wx));
+    let cz = floorDiv16(math.floor(wz));
+    return w["chunks"].has(chunkKey(cx, cz));
+}
+
+fn getBlock(w, wx, wy, wz) {
+    if (wy < 0 || wy >= CHUNK_H) { return 0; }
+    let cx = floorDiv16(wx);
+    let cz = floorDiv16(wz);
+    let key = chunkKey(cx, cz);
+    if (!w["chunks"].has(key)) { return 0; }
+    let ch = w["chunks"][key];
+    if (wy > ch["maxY"] + 1) { return 0; }
+    let lx = wx - cx * 16;
+    let lz = wz - cz * 16;
+    return ch["blocks"].read_u8((wy * 256) + (lz * 16) + lx);
+}
+
+fn getPackedLight(w, wx, wy, wz) {
+    if (wy >= CHUNK_H || wy < 0) { return 240; }
+    let cx = floorDiv16(wx);
+    let cz = floorDiv16(wz);
+    let key = chunkKey(cx, cz);
+    if (!w["chunks"].has(key)) { return 224; }
+    let ch = w["chunks"][key];
+    if (wy > ch["maxY"]) { return 240; }
+    let lx = wx - cx * 16;
+    let lz = wz - cz * 16;
+    return ch["light"].read_u8((wy * 256) + (lz * 16) + lx);
+}
+
+fn rleEncodeChunk(blks) {
+    let out = bytes(0);
+    out.reserve(1024);
+    let idx = 0;
+    while (idx < CHUNK_BYTES) {
+        let val = blks.read_u8(idx);
+        let run = 1;
+        while ((idx + run) < CHUNK_BYTES && run < 255 && blks.read_u8(idx + run) == val) {
+            run = run + 1;
+        }
+        out.push(run);
+        out.push(val);
+        idx = idx + run;
+    }
+    return out;
+}
+
+fn rleDecodeChunk(rle, blks) {
+    let pos = 0;
+    let outIdx = 0;
+    let maxY = 16;
+    while (outIdx < CHUNK_BYTES && pos + 1 < rle.length()) {
+        let run = rle.read_u8(pos);
+        let val = rle.read_u8(pos + 1);
+        pos = pos + 2;
+        for k in 0..run {
+            if (outIdx < CHUNK_BYTES) {
+                blks.write_u8(outIdx, val);
+                if (val > 0) {
+                    let wy = math.floor((outIdx * 1.0) / 256.0);
+                    if (wy > maxY) { maxY = wy; }
+                }
+                outIdx = outIdx + 1;
+            }
+        }
+    }
+    return maxY;
+}
+
+fn relightChunkObj(ch) {
+    let blks = ch["blocks"];
+    let lgts = ch["light"];
+    let topScan = math.min(CHUNK_H - 1, ch["maxY"] + 1);
+    let torches = [];
+
+    for lz in 0..16 {
+        let zOff = lz * 16;
+        for lx in 0..16 {
+            let sky = 15;
+            let xz = zOff + lx;
+            for iy in 0..(topScan + 1) {
+                let wy = topScan - iy;
+                let off = (wy * 256) + xz;
+                let bid = blks.read_u8(off);
+                let emit = 0;
+                if (bid == 16) { emit = 14; }
+                else if (bid == 18) { emit = 12; }
+                else if (bid == 15) { emit = 6; }
+
+                if (bid > 0 && bid != 6 && bid != 9 && bid != 10 && bid != 16 && bid != 18 && bid != 24 && bid < 26) {
+                    sky = 0;
+                } else if (bid == 6 || bid == 10) {
+                    if (sky > 2) { sky = sky - 2; }
+                }
+                lgts.write_u8(off, ((sky & 15) << 4) | emit);
+                if (emit > 0) {
+                    torches.push([lx, wy, lz, emit]);
+                }
+            }
+        }
+    }
+
+    for ti in 0..torches.length() {
+        let src = torches[ti];
+        let sx = src[0]; let sy = src[1]; let sz = src[2]; let pw = src[3];
+        for dy in -3..4 {
+            let yy = sy + dy;
+            if (yy < 0 || yy >= CHUNK_H) { continue; }
+            for dz in -3..4 {
+                let zz = sz + dz;
+                if (zz < 0 || zz >= 16) { continue; }
+                for dx in -3..4 {
+                    let xx = sx + dx;
+                    if (xx < 0 || xx >= 16) { continue; }
+                    let dist = math.abs(dx) + math.abs(dy) + math.abs(dz);
+                    let tl = pw - dist * 3;
+                    if (tl <= 0) { continue; }
+                    let off = (yy * 256) + (zz * 16) + xx;
+                    let cur = lgts.read_u8(off);
+                    if (tl > (cur & 15)) {
+                        lgts.write_u8(off, (cur & 240) | (tl & 15));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn relightChunk(w, cx, cz) {
+    let ch = getChunk(w, cx, cz);
+    if (ch != nalla) {
+        relightChunkObj(ch);
+    }
+}
+
+fn relightAll(w) {
+    let keys = w["chunkKeys"];
+    for i in 0..keys.length() {
+        let k = keys[i];
+        if (w["chunks"].has(k)) {
+            relightChunkObj(w["chunks"][k]);
+            w["chunks"][k]["dirty"] = sach;
+        }
+    }
+}
+
+fn markNeighborsDirty(w, wx, wz) {
+    let cx = floorDiv16(wx);
+    let cz = floorDiv16(wz);
+    let lx = wx - cx * 16;
+    let lz = wz - cz * 16;
+    let c0 = getChunk(w, cx, cz);
+    if (c0 != nalla) { c0["dirty"] = sach; }
+    if (lx == 0) {
+        let cn = getChunk(w, cx - 1, cz);
+        if (cn != nalla) { cn["dirty"] = sach; }
+    }
+    if (lx == 15) {
+        let cp = getChunk(w, cx + 1, cz);
+        if (cp != nalla) { cp["dirty"] = sach; }
+    }
+    if (lz == 0) {
+        let zn = getChunk(w, cx, cz - 1);
+        if (zn != nalla) { zn["dirty"] = sach; }
+    }
+    if (lz == 15) {
+        let zp = getChunk(w, cx, cz + 1);
+        if (zp != nalla) { zp["dirty"] = sach; }
+    }
+}
+
+fn sampleColumn(wx, wz, seed) {
+    let cont = noise.fbm2(wx * 0.018, wz * 0.018, seed + 11, 2);
+    let detail = noise.valueNoise2(wx * 0.09, wz * 0.09, seed + 37);
+    let temp = noise.valueNoise2(wx * 0.014, wz * 0.014, seed + 91);
+
+    let hf = 17.5 + (cont - 0.45) * 32.0 + (detail - 0.5) * 9.0;
+    let h = math.floor(hf);
+    if (h < 9) { h = 9; }
+    if (h > 46) { h = 46; }
+
+    let biome = 0; // 0=plains, 1=desert, 2=snowy, 3=forest
+    if (temp < 0.30 || h > 29) { biome = 2; }
+    else if (temp > 0.68) { biome = 1; }
+    else if (cont > 0.54) { biome = 3; }
+    return {"h": h, "biome": biome};
+}
+
+fn stampTreePartInChunk(blks, bx0, bz0, twx, baseY, twz, seed, curMaxY) {
+    let h = 4 + ((math.floor(noise.hash2(twx, twz, seed + 77) * 10.0)) % 2);
+    let topY = baseY + h;
+    let newMax = curMaxY;
+
+    // Trunk
+    let tx = twx - bx0;
+    let tz = twz - bz0;
+    if (tx >= 0 && tx < 16 && tz >= 0 && tz < 16) {
+        let xz = tz * 16 + tx;
+        for dy in 0..h {
+            let wy = baseY + dy;
+            if (wy > 0 && wy < CHUNK_H) {
+                blks.write_u8((wy * 256) + xz, blocks.BLOCK_OAK_LOG);
+                if (wy > newMax) { newMax = wy; }
+            }
+        }
+    }
+
+    // Canopy clipped deterministically to this chunk
+    for ly in (topY - 2)..(topY + 2) {
+        if (ly <= 0 || ly >= CHUNK_H) { continue; }
+        let rad = (ly >= topY) ? 1 : 2;
+        for dz in -rad..(rad + 1) {
+            let lz = (twz + dz) - bz0;
+            if (lz < 0 || lz >= 16) { continue; }
+            for dx in -rad..(rad + 1) {
+                let lx = (twx + dx) - bx0;
+                if (lx < 0 || lx >= 16) { continue; }
+                if (math.abs(dx) == 2 && math.abs(dz) == 2 && ly == topY - 1) { continue; }
+                if (dx == 0 && dz == 0 && ly < topY) { continue; }
+                let off = (ly * 256) + (lz * 16) + lx;
+                if (blks.read_u8(off) == blocks.BLOCK_AIR) {
+                    blks.write_u8(off, blocks.BLOCK_OAK_LEAVES);
+                    if (ly > newMax) { newMax = ly; }
+                }
+            }
+        }
+    }
+    return newMax;
+}
+
+fn generateChunk(w, cx, cz) {
+    let key = chunkKey(cx, cz);
+    if (w["chunks"].has(key)) {
+        return w["chunks"][key];
+    }
+
+    let seed = w["seed"];
+    let blks = bytes(CHUNK_BYTES);
+    let lgts = bytes(CHUNK_BYTES);
+    let cMaxY = SEA_LEVEL + 4;
+    let edited = jhooth;
+
+    if (w["edited"].has(key)) {
+        cMaxY = rleDecodeChunk(w["edited"][key], blks);
+        edited = sach;
+    } else {
+        let bx0 = cx * 16;
+        let bz0 = cz * 16;
+        let cgx0 = cx * 4;
+        let cgz0 = cz * 4;
+
+        // Pre-sample columns first so we know exact chunk maxH for cave grid bounds
+        let colHs = [];
+        let colBiomes = [];
+        let maxColH = 12;
+        for lz in 0..16 {
+            let wz = bz0 + lz;
+            for lx in 0..16 {
+                let col = sampleColumn(bx0 + lx, wz, seed);
+                let chH = col["h"];
+                colHs.push(chH);
+                colBiomes.push(col["biome"]);
+                if (chH > maxColH) { maxColH = chH; }
+            }
+        }
+
+        // Pre-sample 4x4x4 coarse 3D worm-noise grids directly via seamless world-grid hash3
+        let maxGy = math.min(11, math.floor(maxColH / 4) + 1);
+        let caveA = [];
+        let caveB = [];
+        for gy in 0..(maxGy + 1) {
+            for gz in 0..5 {
+                let cgz = cgz0 + gz;
+                for gx in 0..5 {
+                    let cgx = cgx0 + gx;
+                    caveA.push(noise.hash3(cgx, gy, cgz, seed + 503));
+                    caveB.push(noise.hash3(cgx, gy, cgz, seed + 809));
+                }
+            }
+        }
+        // Bounding check per 4x4x4 cell: skip interpolation completely for ~85% of stone
+        let cellHasCave = [];
+        for gy in 0..maxGy {
+            let yOffC = gy * 25;
+            for gz in 0..4 {
+                let zOffC = yOffC + gz * 5;
+                for gx in 0..4 {
+                    let i0 = zOffC + gx;
+                    let i1 = i0 + 25;
+                    let aMin = math.min(math.min(math.min(caveA[i0], caveA[i0 + 1]), math.min(caveA[i0 + 5], caveA[i0 + 6])), math.min(math.min(caveA[i1], caveA[i1 + 1]), math.min(caveA[i1 + 5], caveA[i1 + 6])));
+                    let aMax = math.max(math.max(math.max(caveA[i0], caveA[i0 + 1]), math.max(caveA[i0 + 5], caveA[i0 + 6])), math.max(math.max(caveA[i1], caveA[i1 + 1]), math.max(caveA[i1 + 5], caveA[i1 + 6])));
+                    let bMin = math.min(math.min(math.min(caveB[i0], caveB[i0 + 1]), math.min(caveB[i0 + 5], caveB[i0 + 6])), math.min(math.min(caveB[i1], caveB[i1 + 1]), math.min(caveB[i1 + 5], caveB[i1 + 6])));
+                    let bMax = math.max(math.max(math.max(caveB[i0], caveB[i0 + 1]), math.max(caveB[i0 + 5], caveB[i0 + 6])), math.max(math.max(caveB[i1], caveB[i1 + 1]), math.max(caveB[i1 + 5], caveB[i1 + 6])));
+                    let ok = (aMin <= 0.61 && aMax >= 0.39 && bMin <= 0.61 && bMax >= 0.39);
+                    cellHasCave.push(ok);
+                }
+            }
+        }
+
+        for lz in 0..16 {
+            let wz = bz0 + lz;
+            let zOff = lz * 16;
+            let gz = math.floor(lz / 4);
+            let fz = (lz - gz * 4) * 0.25;
+            for lx in 0..16 {
+                let wx = bx0 + lx;
+                let xz = zOff + lx;
+                let h = colHs[xz];
+                let biome = colBiomes[xz];
+                let colTop = (h > SEA_LEVEL) ? h : SEA_LEVEL;
+                if (colTop > cMaxY) { cMaxY = colTop; }
+                let gx = math.floor(lx / 4);
+                let fx = (lx - gx * 4) * 0.25;
+                let caveTop = (h > SEA_LEVEL) ? (h - 4) : (h - 5);
+                let cXZ = gz * 4 + gx;
+
+                blks.write_u8(xz, blocks.BLOCK_BEDROCK);
+                for wy in 1..(h - 3) {
+                    let oh = ((wx * 73856093) ^ (wy * 19349663) ^ (wz * 83492791) ^ seed) & 255;
+                    let bid = blocks.BLOCK_STONE;
+                    if (wy >= 2 && wy <= 15 && oh >= 250) { bid = blocks.BLOCK_DIAMOND_ORE; }
+                    else if (wy < 34 && oh >= 242) { bid = blocks.BLOCK_IRON_ORE; }
+                    else if (wy < 46 && oh >= 232) { bid = blocks.BLOCK_COAL_ORE; }
+
+                    if (wy >= 2 && wy <= caveTop && wy < maxGy * 4) {
+                        let cY = (wy >= 4) ? (wy - 4) : 0;
+                        let gy = math.floor(cY / 4);
+                        if (cellHasCave[gy * 16 + cXZ]) {
+                            let fy = (cY - gy * 4) * 0.25;
+                            let i000 = gy * 25 + gz * 5 + gx;
+                            let i010 = i000 + 25;
+
+                            let a00 = caveA[i000] + (caveA[i000 + 1] - caveA[i000]) * fx;
+                            let a01 = caveA[i000 + 5] + (caveA[i000 + 6] - caveA[i000 + 5]) * fx;
+                            let a10 = caveA[i010] + (caveA[i010 + 1] - caveA[i010]) * fx;
+                            let a11 = caveA[i010 + 5] + (caveA[i010 + 6] - caveA[i010 + 5]) * fx;
+                            let ay0 = a00 + (a01 - a00) * fz;
+                            let ay1 = a10 + (a11 - a10) * fz;
+                            let da = (ay0 + (ay1 - ay0) * fy) - 0.5;
+                            let daSq = da * da;
+
+                            if (daSq < 0.011) {
+                                let b00 = caveB[i000] + (caveB[i000 + 1] - caveB[i000]) * fx;
+                                let b01 = caveB[i000 + 5] + (caveB[i000 + 6] - caveB[i000 + 5]) * fx;
+                                let b10 = caveB[i010] + (caveB[i010 + 1] - caveB[i010]) * fx;
+                                let b11 = caveB[i010 + 5] + (caveB[i010 + 6] - caveB[i010 + 5]) * fx;
+                                let by0 = b00 + (b01 - b00) * fz;
+                                let by1 = b10 + (b11 - b10) * fz;
+                                let db = (by0 + (by1 - by0) * fy) - 0.5;
+                                let dSq = daSq + db * db;
+                                if (wy >= 6 && dSq < 0.0085) {
+                                    if (wy <= 8 && noise.valueNoise2(wx * 0.04, wz * 0.04, seed + 919) > 0.66) {
+                                        bid = blocks.BLOCK_LAVA;
+                                    } else {
+                                        bid = blocks.BLOCK_AIR;
+                                    }
+                                } else if (wy <= 8 && dSq < 0.011 && noise.valueNoise2(wx * 0.04, wz * 0.04, seed + 919) > 0.68) {
+                                    bid = (wy <= 5) ? blocks.BLOCK_LAVA : blocks.BLOCK_AIR;
+                                }
+                            }
+                        }
+                    }
+                    if (bid != 0) {
+                        blks.write_u8((wy * 256) + xz, bid);
+                    }
+                }
+
+                let underBid = (biome == 1) ? blocks.BLOCK_SANDSTONE : blocks.BLOCK_DIRT;
+                for wy in (h - 3)..h {
+                    if (wy > 0) {
+                        blks.write_u8((wy * 256) + xz, underBid);
+                    }
+                }
+
+                let topBid = blocks.BLOCK_GRASS;
+                if (h <= SEA_LEVEL + 1 || biome == 1) { topBid = blocks.BLOCK_SAND; }
+                else if (biome == 2) { topBid = blocks.BLOCK_SNOW_GRASS; }
+                if (h == SEA_LEVEL - 1 && (noise.hash2(wx, wz, seed + 88) > 0.68)) {
+                    topBid = blocks.BLOCK_CLAY;
+                }
+                blks.write_u8((h * 256) + xz, topBid);
+
+                if (h < SEA_LEVEL) {
+                    for wy in (h + 1)..(SEA_LEVEL + 1) {
+                        blks.write_u8((wy * 256) + xz, blocks.BLOCK_WATER);
+                    }
+                }
+            }
+        }
+
+        // Cross-chunk seamless trees from deterministic world-space anchors
+        for twz in (bz0 - 2)..(bz0 + 18) {
+            for twx in (bx0 - 2)..(bx0 + 18) {
+                if ((twx & 7) == 2 && (twz & 7) == 5) {
+                    let scol = sampleColumn(twx, twz, seed);
+                    let sy = scol["h"];
+                    let sb = scol["biome"];
+                    let prob = (sb == 3) ? 0.35 : 0.65;
+                    if (sb != 1 && sb != 2 && sy > SEA_LEVEL + 1 && sy < 44 && noise.hash2(twx, twz, seed + 999) > prob) {
+                        cMaxY = stampTreePartInChunk(blks, bx0, bz0, twx, sy + 1, twz, seed, cMaxY);
+                    }
+                }
+            }
+        }
+    }
+
+    let ch = {
+        "cx": cx,
+        "cz": cz,
+        "key": key,
+        "blocks": blks,
+        "light": lgts,
+        "dirty": sach,
+        "edited": edited,
+        "maxY": cMaxY
+    };
+    relightChunkObj(ch);
+    w["chunks"][key] = ch;
+    w["chunkKeys"].push(key);
+
+    // Refresh adjacent loaded chunks so edge faces cull cleanly across chunk borders
+    let n1 = getChunk(w, cx - 1, cz); if (n1 != nalla) { n1["dirty"] = sach; }
+    let n2 = getChunk(w, cx + 1, cz); if (n2 != nalla) { n2["dirty"] = sach; }
+    let n3 = getChunk(w, cx, cz - 1); if (n3 != nalla) { n3["dirty"] = sach; }
+    let n4 = getChunk(w, cx, cz + 1); if (n4 != nalla) { n4["dirty"] = sach; }
+    return ch;
+}
+
+fn ensureChunk(w, cx, cz) {
+    let key = chunkKey(cx, cz);
+    if (w["chunks"].has(key)) {
+        return w["chunks"][key];
+    }
+    return generateChunk(w, cx, cz);
+}
+
+fn findSafeSpawn(w) {
+    let seed = w["seed"];
+    for rad in 0..8 {
+        for dz in -rad..(rad + 1) {
+            for dx in -rad..(rad + 1) {
+                let wx = dx * 4;
+                let wz = dz * 4;
+                let col = sampleColumn(wx, wz, seed);
+                if (col["h"] >= SEA_LEVEL + 1 && col["h"] <= 34) {
+                    return [wx, wz];
+                }
+            }
+        }
+    }
+    return [0, 0];
+}
+
+fn ensureInitialArea(w, spawnWx, spawnWz, radius) {
+    let scx = floorDiv16(math.floor(spawnWx));
+    let scz = floorDiv16(math.floor(spawnWz));
+    for r in 0..(radius + 1) {
+        for dz in -r..(r + 1) {
+            for dx in -r..(r + 1) {
+                ensureChunk(w, scx + dx, scz + dz);
+            }
+        }
+    }
+}
+
+fn streamAround(w, px, pz, renderDist, maxGen) {
+    let pcx = floorDiv16(math.floor(px));
+    let pcz = floorDiv16(math.floor(pz));
+    let genCount = 0;
+    let rLimSq = (renderDist + 0.5) * (renderDist + 0.5);
+
+    // Generate nearest missing chunks first in concentric rings with circular distance culling
+    for r in 0..(renderDist + 1) {
+        for dz in -r..(r + 1) {
+            for dx in -r..(r + 1) {
+                if (math.abs(dx) != r && math.abs(dz) != r) { continue; }
+                if ((dx * dx + dz * dz) > rLimSq) { continue; }
+                let cx = pcx + dx;
+                let cz = pcz + dz;
+                let k = chunkKey(cx, cz);
+                if (!w["chunks"].has(k)) {
+                    generateChunk(w, cx, cz);
+                    genCount = genCount + 1;
+                    if (genCount >= maxGen) {
+                        r = renderDist + 9;
+                        dx = 999;
+                        dz = 999;
+                    }
+                }
+            }
+        }
+    }
+
+    // Evict chunks beyond circular renderDist + 2 (preserving edited chunks via RLE archive)
+    let evictSq = (renderDist + 2.5) * (renderDist + 2.5);
+    let keys = w["chunkKeys"];
+    let needPrune = jhooth;
+    for i in 0..keys.length() {
+        let ch = w["chunks"][keys[i]];
+        let cdx = ch["cx"] - pcx;
+        let cdz = ch["cz"] - pcz;
+        if ((cdx * cdx + cdz * cdz) > evictSq) {
+            needPrune = sach;
+        }
+    }
+    if (needPrune) {
+        let nextChunks = {};
+        let nextKeys = [];
+        for i in 0..keys.length() {
+            let k = keys[i];
+            let ch = w["chunks"][k];
+            let cdx = ch["cx"] - pcx;
+            let cdz = ch["cz"] - pcz;
+            if ((cdx * cdx + cdz * cdz) > evictSq) {
+                if (ch["edited"]) {
+                    w["edited"][k] = rleEncodeChunk(ch["blocks"]);
+                }
+            } else {
+                nextChunks[k] = ch;
+                nextKeys.push(k);
+            }
+        }
+        w["chunks"] = nextChunks;
+        w["chunkKeys"] = nextKeys;
+    }
+}
+
+fn recordEditedCoord(w, cx, cz) {
+    let key = chunkKey(cx, cz);
+    if (!w["editedCoords"].has(key)) {
+        w["editedCoords"][key] = [cx, cz];
+        w["editedKeys"].push(key);
+    }
+}
+
+fn setBlockRaw(w, wx, wy, wz, bid) {
+    if (wy < 0 || wy >= CHUNK_H) { return jhooth; }
+    let cx = floorDiv16(wx);
+    let cz = floorDiv16(wz);
+    let ch = ensureChunk(w, cx, cz);
+    let lx = wx - cx * 16;
+    let lz = wz - cz * 16;
+    ch["blocks"].write_u8((wy * 256) + (lz * 16) + lx, bid & 255);
+    if (bid > 0 && wy > ch["maxY"]) { ch["maxY"] = wy; }
+    ch["dirty"] = sach;
+    ch["edited"] = sach;
+    recordEditedCoord(w, cx, cz);
+    return sach;
+}
+
+fn setBlock(w, wx, wy, wz, bid) {
+    let ok = setBlockRaw(w, wx, wy, wz, bid);
+    if (!ok) { return jhooth; }
+    let cx = floorDiv16(wx);
+    let cz = floorDiv16(wz);
+    relightChunk(w, cx, cz);
+    markNeighborsDirty(w, wx, wz);
+    w["modified"] = w["modified"] + 1;
+    return sach;
+}
+
+fn generateTerrain(w) {
+    ensureInitialArea(w, 0, 0, 2);
+}
+
+fn getSurfaceY(w, wx, wz) {
+    let cx = floorDiv16(wx);
+    let cz = floorDiv16(wz);
+    let ch = getChunk(w, cx, cz);
+    if (ch == nalla) {
+        return sampleColumn(wx, wz, w["seed"])["h"];
+    }
+    let topScan = math.min(CHUNK_H - 1, ch["maxY"] + 2);
+    for iy in 0..(topScan + 1) {
+        let wy = topScan - iy;
+        let b = getBlock(w, wx, wy, wz);
+        if (b > 0 && b != blocks.BLOCK_WATER && b != blocks.BLOCK_OAK_LEAVES) {
+            return wy;
+        }
+    }
+    return SEA_LEVEL + 2;
+}

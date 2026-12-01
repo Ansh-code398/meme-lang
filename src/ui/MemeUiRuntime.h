@@ -125,11 +125,128 @@ public:
     std::function<void(EguiContext &)> eguiUpdateFn = nullptr;
     std::function<void(const std::string &)> clipboardWriteFn = nullptr;
     std::function<std::string()> clipboardReadFn = nullptr;
+    std::function<bool(bool)> setPointerLockHook = nullptr;
 
     UiNode cachedRoot;
     bool isImmediateMode = false;
     bool needsRender = true;
     int version = 1;
+    int targetFps = 0; // 0 = VSync/unthrottled, or clamped 1..240
+
+    // -----------------------------------------------------------------------
+    // 3D Graphics Retained Resources & Frame Passes
+    // -----------------------------------------------------------------------
+    int nextGfxTexId = 1;
+    int nextGfxMeshId = 1;
+    std::unordered_map<int, Gfx3dTextureData> gfxTextures;
+    std::unordered_map<int, Gfx3dMeshData> gfxMeshes;
+    Gfx3dCameraPass gfxPass;
+    std::vector<Gfx3dCameraPass> gfxPasses;
+
+    int gfxCreateTexture(int w, int h, const std::vector<uint8_t> &rgba, bool nearestFilter) {
+        if (w <= 0 || h <= 0) return -1;
+        uint64_t expected = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ULL;
+        if (rgba.size() < expected) return -1;
+        int id = nextGfxTexId++;
+        Gfx3dTextureData td;
+        td.id = id;
+        td.width = w;
+        td.height = h;
+        td.nearestFilter = nearestFilter;
+        td.version = 1;
+        td.rgba.assign(rgba.begin(), rgba.begin() + static_cast<ptrdiff_t>(expected));
+        gfxTextures[id] = std::move(td);
+        return id;
+    }
+
+    bool gfxUpdateTexture(int texId, int w, int h, const std::vector<uint8_t> &rgba) {
+        if (texId <= 0 || w <= 0 || h <= 0) return false;
+        auto it = gfxTextures.find(texId);
+        if (it == gfxTextures.end()) return false;
+        uint64_t expected = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ULL;
+        if (rgba.size() < expected) return false;
+        it->second.width = w;
+        it->second.height = h;
+        it->second.rgba.assign(rgba.begin(), rgba.begin() + static_cast<ptrdiff_t>(expected));
+        it->second.version++;
+        return true;
+    }
+
+    bool gfxDestroyTexture(int texId) {
+        return gfxTextures.erase(texId) > 0;
+    }
+
+    int gfxCreateMesh() {
+        int id = nextGfxMeshId++;
+        Gfx3dMeshData md;
+        md.id = id;
+        md.version = 1;
+        gfxMeshes[id] = std::move(md);
+        return id;
+    }
+
+    bool gfxSetMesh(int meshId, const std::vector<uint8_t> &vertexBytes, const std::vector<uint8_t> &indexBytes) {
+        if (meshId <= 0) return false;
+        auto it = gfxMeshes.find(meshId);
+        if (it == gfxMeshes.end()) return false;
+        if (!vertexBytes.empty() && (vertexBytes.size() % sizeof(Gfx3dVertex)) != 0) return false;
+        if (!indexBytes.empty() && (indexBytes.size() % 12) != 0) return false;
+        it->second.vertexBytes = vertexBytes;
+        it->second.indexBytes = indexBytes;
+        it->second.version++;
+        return true;
+    }
+
+    bool gfxDestroyMesh(int meshId) {
+        return gfxMeshes.erase(meshId) > 0;
+    }
+
+    void gfxBegin3D(float camX, float camY, float camZ, float yaw, float pitch,
+                    float fovDeg, float nearZ, float farZ,
+                    float skyR, float skyG, float skyB, float fogStart, float fogEnd) {
+        if (gfxPass.active) {
+            gfxPass.active = false;
+            gfxPasses.push_back(std::move(gfxPass));
+        }
+        gfxPass = Gfx3dCameraPass{};
+        gfxPass.active = true;
+        gfxPass.camX = camX;
+        gfxPass.camY = camY;
+        gfxPass.camZ = camZ;
+        gfxPass.yaw = yaw;
+        gfxPass.pitch = pitch;
+        gfxPass.fovDeg = fovDeg;
+        gfxPass.nearZ = nearZ;
+        gfxPass.farZ = farZ;
+        gfxPass.skyR = skyR;
+        gfxPass.skyG = skyG;
+        gfxPass.skyB = skyB;
+        gfxPass.fogStart = fogStart;
+        gfxPass.fogEnd = fogEnd;
+    }
+
+    bool gfxDrawMesh(int meshId, int texId, float mx, float my, float mz, float rotY, float scale, int passMode) {
+        if (!gfxPass.active) return false;
+        if (gfxMeshes.find(meshId) == gfxMeshes.end()) return false;
+        Gfx3dDrawCmd cmd;
+        cmd.meshId = meshId;
+        cmd.texId = texId;
+        cmd.modelX = mx;
+        cmd.modelY = my;
+        cmd.modelZ = mz;
+        cmd.rotY = rotY;
+        cmd.scale = scale;
+        cmd.passMode = passMode;
+        gfxPass.drawCmds.push_back(cmd);
+        return true;
+    }
+
+    void gfxEnd3D() {
+        if (!gfxPass.active) return;
+        gfxPass.active = false;
+        gfxPasses.push_back(std::move(gfxPass));
+        gfxPass = Gfx3dCameraPass{};
+    }
 
     void indexNodes(const UiNode &node, const std::string &keyPrefix, int idx, int &idCounter, std::unordered_map<int, const UiNode *> &outMap) {
         if (node.isText) return;
@@ -195,6 +312,8 @@ public:
     void renderFrame(float vw, float vh) {
         input.viewportW = vw;
         input.viewportH = vh;
+        gfxPasses.clear();
+        gfxPass = Gfx3dCameraPass{};
 
         if (isImmediateMode && eguiUpdateFn) {
             egui.interaction.scrollOffsetsY = interaction.scrollOffsetsY;
@@ -202,11 +321,16 @@ public:
             egui.beginFrame(input);
             eguiUpdateFn(egui);
             egui.endFrame();
+            if (gfxPass.active) gfxEnd3D();
             interaction.scrollOffsetsY = egui.interaction.scrollOffsetsY;
             interaction.scrollOffsetsX = egui.interaction.scrollOffsetsX;
             lastCmds = egui.cmds;
+            if (!gfxPasses.empty() && !lastCmds.empty() && lastCmds[0].type == "FILL_ROUND_RECT" && lastCmds[0].color == "#020617") {
+                lastCmds.erase(lastCmds.begin());
+            }
             lastHits = egui.hitRegions;
             lastMesh = Tessellator::tessellate(lastCmds, vw, vh);
+            input.clearFrameEdges();
             needsRender = false;
             return;
         }

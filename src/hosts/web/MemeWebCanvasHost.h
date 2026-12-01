@@ -35,6 +35,13 @@ inline void bindSession(MemeUI::UiSession *sess, std::function<void()> rerender 
     if (sess) {
         sess->clipboardReadFn = []() -> std::string { return MemeNative::clipboardGet(); };
         sess->clipboardWriteFn = [](const std::string &s) { g_clipboardBuf = s; MemeNative::clipboardSet(s); };
+#if defined(__EMSCRIPTEN__)
+        MemeNative::detail::ensureIdbfsMounted();
+        sess->setPointerLockHook = [](bool locked) -> bool {
+            EM_ASM({ if (typeof window !== "undefined" && window.__MEME_REQ_PTR_LOCK__) window.__MEME_REQ_PTR_LOCK__($0 !== 0); }, locked ? 1 : 0);
+            return true;
+        };
+#endif
         auto &nh = MemeNative::hooks();
         nh.requestRerender = []() {
             if (g_activeSession) g_activeSession->needsRender = true;
@@ -76,13 +83,18 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
             "<link rel=\"icon\" href=\"favicon.ico\" />\n"
             "<link rel=\"apple-touch-icon\" href=\"apple-touch-icon.png\" />\n"
             "<meta name=\"theme-color\" content=\"" + themeColor + "\" />\n"
-            "<meta name=\"apple-mobile-web-app-capable\" content=\"yes\" />\n"
+            "<meta name=\"mobile-web-app-capable\" content=\"yes\" />\n"
             "<meta name=\"apple-mobile-web-app-status-bar-style\" content=\"black-translucent\" />\n";
     }
     if (!permissionsPolicy.empty()) {
         pwaHead += "<meta http-equiv=\"Permissions-Policy\" content=\"" + permissionsPolicy + "\" />\n";
     }
-    return std::string(R"HTML(<!doctype html>
+    std::string verQuery;
+  {
+      size_t qp = jsFileName.find('?');
+      if (qp != std::string::npos) verQuery = jsFileName.substr(qp);
+  }
+  return std::string(R"HTML(<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -90,7 +102,7 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
 )HTML") + pwaHead + R"HTML(<title>)HTML" + title + R"HTML(</title>
 <style>
-  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: )HTML" + themeColor + R"HTML(; }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; overscroll-behavior: none; touch-action: none; background: )HTML" + themeColor + R"HTML(; }
   canvas#meme-canvas { display: block; width: 100vw; height: 100vh; outline: none; touch-action: none; }
   #meme-splash { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; background: )HTML" + themeColor + R"HTML(; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; z-index: 9999; pointer-events: none; }
   #meme-splash .meme-spin { width: 34px; height: 34px; border-radius: 9999px; border: 3px solid #1e293b; border-top-color: #6366f1; animation: memeSpin 0.8s linear infinite; }
@@ -104,10 +116,88 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
 (async () => {
   const canvas = document.getElementById("meme-canvas");
   let Mod = null;
-  let gl = canvas.getContext("webgl2", { alpha: false, antialias: true });
+  window.__memeUnlockAudio = () => {
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return null;
+      if (!window.__memeAudioCtx) window.__memeAudioCtx = new Ctx();
+      const ctx = window.__memeAudioCtx;
+      if (ctx && ctx.state === "suspended" && ctx.resume) {
+        const p = ctx.resume();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      }
+      if (ctx && ctx.state === "running" && !window.__memeAudioPrimed) {
+        window.__memeAudioPrimed = true;
+        try {
+          const b = ctx.createBuffer(1, 1, ctx.sampleRate || 22050);
+          const s = ctx.createBufferSource();
+          s.buffer = b;
+          s.connect(ctx.destination);
+          s.start(0);
+        } catch (_) {}
+      }
+      return ctx;
+    } catch (_) { return null; }
+  };
+  let gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: true, preserveDrawingBuffer: true, powerPreference: "high-performance" });
   let ctx2d = gl ? null : canvas.getContext("2d");
   let glProg = null, atlasTex = null, vbo = null, ibo = null, lastAtlasVer = 0;
   let uVp = null, uAtl = null, aPos = -1, aUv = -1, aCol = -1;
+  let gl3dProg = null, whiteTex3d = null;
+  let u3Mvp = null, u3Model = null, u3Cam = null, u3Tex = null, u3FogCol = null, u3FogS = null, u3FogE = null, u3Cut = null;
+  let a3Pos = -1, a3Uv = -1, a3Col = -1;
+  const tex3dCache = new Map();
+  const mesh3dCache = new Map();
+  const tmpMvp3d = new Float32Array(16);
+  const tmpMod3d = new Float32Array(16);
+  const tmpView3d = new Float32Array(16);
+  const tmpProj3d = new Float32Array(16);
+  const tmpVp3d = new Float32Array(16);
+
+  function mulM4Into(out, a, b) {
+    for (let c = 0; c < 4; c++) {
+      const c4 = c * 4, b0 = b[c4], b1 = b[c4 + 1], b2 = b[c4 + 2], b3 = b[c4 + 3];
+      out[c4]     = a[0]*b0 + a[4]*b1 + a[8]*b2  + a[12]*b3;
+      out[c4 + 1] = a[1]*b0 + a[5]*b1 + a[9]*b2  + a[13]*b3;
+      out[c4 + 2] = a[2]*b0 + a[6]*b1 + a[10]*b2 + a[14]*b3;
+      out[c4 + 3] = a[3]*b0 + a[7]*b1 + a[11]*b2 + a[15]*b3;
+    }
+    return out;
+  }
+  function perspM4(fovDeg, aspect, nz, fz) {
+    const f = 1.0 / Math.tan(Math.max(10, Math.min(170, fovDeg)) * Math.PI / 360.0);
+    const n = Math.max(0.01, nz), fa = Math.max(n + 0.1, fz);
+    const p = tmpProj3d;
+    p.fill(0);
+    p[0] = f / Math.max(0.01, aspect); p[5] = f;
+    p[10] = -(fa + n) / (fa - n); p[11] = -1;
+    p[14] = -(2 * fa * n) / (fa - n);
+    return p;
+  }
+  function viewM4(cx, cy, cz, yaw, pitch) {
+    const cp = Math.cos(pitch), sp = Math.sin(pitch), cyaw = Math.cos(yaw), syaw = Math.sin(yaw);
+    const fx = syaw * cp, fy = sp, fz = -cyaw * cp;
+    const rx = cyaw, ry = 0, rz = syaw;
+    const ux = ry * fz - rz * fy, uy = rz * fx - rx * fz, uz = rx * fy - ry * fx;
+    const v = tmpView3d;
+    v[0]=rx; v[4]=ry; v[8]=rz; v[12]=-(rx*cx+ry*cy+rz*cz);
+    v[1]=ux; v[5]=uy; v[9]=uz; v[13]=-(ux*cx+uy*cy+uz*cz);
+    v[2]=-fx; v[6]=-fy; v[10]=-fz; v[14]=(fx*cx+fy*cy+fz*cz);
+    v[3]=0; v[7]=0; v[11]=0; v[15]=1;
+    return v;
+  }
+  function modelM4(mx, my, mz, ry, sc) {
+    const m = tmpMod3d;
+    if (ry === 0 && sc === 1) {
+      m[0]=1; m[1]=0; m[2]=0; m[3]=0; m[4]=0; m[5]=1; m[6]=0; m[7]=0;
+      m[8]=0; m[9]=0; m[10]=1; m[11]=0; m[12]=mx; m[13]=my; m[14]=mz; m[15]=1;
+      return m;
+    }
+    const c = Math.cos(ry), s = Math.sin(ry);
+    m[0]=c*sc; m[1]=0; m[2]=-s*sc; m[3]=0; m[4]=0; m[5]=sc; m[6]=0; m[7]=0;
+    m[8]=s*sc; m[9]=0; m[10]=c*sc; m[11]=0; m[12]=mx; m[13]=my; m[14]=mz; m[15]=1;
+    return m;
+  }
 
   function initGl() {
     if (!gl) return false;
@@ -128,6 +218,27 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
         vec4 tex = texture(uAtl, vUv);
         fragColor = vec4(vCol.rgb * tex.rgb, vCol.a * tex.a);
       }`;
+    const vs3dSrc = `#version 300 es
+      in vec3 aPos; in vec2 aUv; in vec4 aCol;
+      uniform mat4 uMvp; uniform mat4 uModel; uniform vec3 uCam;
+      out vec2 vUv; out vec4 vCol; out float vDist;
+      void main() {
+        vec4 wp = uModel * vec4(aPos, 1.0);
+        gl_Position = uMvp * vec4(aPos, 1.0);
+        vUv = aUv; vCol = aCol; vDist = length(wp.xyz - uCam);
+      }`;
+    const fs3dSrc = `#version 300 es
+      precision mediump float;
+      uniform sampler2D uTex; uniform vec3 uFogCol; uniform float uFogS; uniform float uFogE; uniform float uCut;
+      in vec2 vUv; in vec4 vCol; in float vDist;
+      out vec4 fragColor;
+      void main() {
+        vec4 t = texture(uTex, vUv);
+        float a = t.a * vCol.a;
+        if (uCut > 0.5 && a < 0.5) discard;
+        float fogT = clamp((vDist - uFogS) / max(0.001, uFogE - uFogS), 0.0, 1.0);
+        fragColor = vec4(mix(t.rgb * vCol.rgb, uFogCol, fogT), a);
+      }`;
     const comp = (t, s) => { const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh); return sh; };
     glProg = gl.createProgram();
     gl.attachShader(glProg, comp(gl.VERTEX_SHADER, vsSrc));
@@ -140,6 +251,28 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
     uAtl = gl.getUniformLocation(glProg, "uAtl");
     vbo = gl.createBuffer();
     ibo = gl.createBuffer();
+
+    gl3dProg = gl.createProgram();
+    gl.attachShader(gl3dProg, comp(gl.VERTEX_SHADER, vs3dSrc));
+    gl.attachShader(gl3dProg, comp(gl.FRAGMENT_SHADER, fs3dSrc));
+    gl.linkProgram(gl3dProg);
+    a3Pos = gl.getAttribLocation(gl3dProg, "aPos");
+    a3Uv = gl.getAttribLocation(gl3dProg, "aUv");
+    a3Col = gl.getAttribLocation(gl3dProg, "aCol");
+    u3Mvp = gl.getUniformLocation(gl3dProg, "uMvp");
+    u3Model = gl.getUniformLocation(gl3dProg, "uModel");
+    u3Cam = gl.getUniformLocation(gl3dProg, "uCam");
+    u3Tex = gl.getUniformLocation(gl3dProg, "uTex");
+    u3FogCol = gl.getUniformLocation(gl3dProg, "uFogCol");
+    u3FogS = gl.getUniformLocation(gl3dProg, "uFogS");
+    u3FogE = gl.getUniformLocation(gl3dProg, "uFogE");
+    u3Cut = gl.getUniformLocation(gl3dProg, "uCut");
+
+    whiteTex3d = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, whiteTex3d);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255,255,255,255]));
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
 
     const aw = Mod._meme_web_get_atlas_width ? Mod._meme_web_get_atlas_width() : 512;
     const ah = Mod._meme_web_get_atlas_height ? Mod._meme_web_get_atlas_height() : 512;
@@ -161,6 +294,7 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
     const dpr = window.devicePixelRatio || 1;
     const vw = canvas.clientWidth || window.innerWidth || 960;
     const vh = canvas.clientHeight || window.innerHeight || 720;
+    if (vw <= 0 || vh <= 0) return;
     if (canvas.width !== Math.floor(vw * dpr) || canvas.height !== Math.floor(vh * dpr)) {
       canvas.width = Math.floor(vw * dpr);
       canvas.height = Math.floor(vh * dpr);
@@ -169,8 +303,164 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
 
     if (gl && glProg) {
       gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.clearColor(0.008, 0.024, 0.09, 1.0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
+      const useBin3d = !!(Mod._meme_web_get_3d_pass_count && Mod.HEAPF32 && Mod.HEAP32);
+      const passCount = useBin3d ? Mod._meme_web_get_3d_pass_count() : 0;
+      const legacyPasses = (!useBin3d && Mod._meme_web_get_3d_passes_json)
+        ? JSON.parse(Mod.UTF8ToString(Mod._meme_web_get_3d_passes_json()))
+        : null;
+      const totalPasses = useBin3d ? passCount : (legacyPasses ? legacyPasses.length : 0);
+
+      if (totalPasses > 0 && gl3dProg) {
+        let skyR = 0.48, skyG = 0.68, skyB = 0.96;
+        if (useBin3d) {
+          const pf0 = Mod._meme_web_get_3d_pass_floats_ptr(0) >> 2;
+          skyR = Mod.HEAPF32[pf0]; skyG = Mod.HEAPF32[pf0 + 1]; skyB = Mod.HEAPF32[pf0 + 2];
+        } else {
+          skyR = legacyPasses[0].skyR; skyG = legacyPasses[0].skyG; skyB = legacyPasses[0].skyB;
+        }
+        gl.disable(gl.SCISSOR_TEST);
+        gl.clearColor(skyR, skyG, skyB, 1.0);
+        gl.clearDepth(1.0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.enable(gl.DEPTH_TEST);
+        gl.useProgram(gl3dProg);
+        gl.uniform1i(u3Tex, 0);
+        gl.activeTexture(gl.TEXTURE0);
+        const aspect = canvas.width / Math.max(1, canvas.height);
+
+        const drawOne3dCmd = (vp, meshId, texId, mx, my, mz, ry, sc, state) => {
+          const mVer = Mod._meme_web_get_3d_mesh_version(meshId);
+          if (mVer <= 0) return;
+          let mc = mesh3dCache.get(meshId);
+          if (!mc || mc.version !== mVer) {
+            const vPtr = Mod._meme_web_get_3d_vertex_ptr(meshId);
+            const vBytes = Mod._meme_web_get_3d_vertex_bytes(meshId);
+            const iPtr = Mod._meme_web_get_3d_index_ptr(meshId);
+            const iBytes = Mod._meme_web_get_3d_index_bytes(meshId);
+            if (!mc) {
+              mc = { vbo: gl.createBuffer(), ibo: gl.createBuffer(), vao: gl.createVertexArray ? gl.createVertexArray() : null, iCount: 0, version: 0 };
+              mesh3dCache.set(meshId, mc);
+            }
+            if (vPtr && vBytes > 0 && iPtr && iBytes > 0) {
+              if (mc.vao) gl.bindVertexArray(mc.vao);
+              gl.bindBuffer(gl.ARRAY_BUFFER, mc.vbo);
+              gl.bufferData(gl.ARRAY_BUFFER, Mod.HEAPU8.subarray(vPtr, vPtr + vBytes), gl.STATIC_DRAW);
+              gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mc.ibo);
+              gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, Mod.HEAPU32.subarray(iPtr >> 2, (iPtr >> 2) + (iBytes >> 2)), gl.STATIC_DRAW);
+              if (mc.vao) {
+                gl.enableVertexAttribArray(a3Pos);
+                gl.vertexAttribPointer(a3Pos, 3, gl.FLOAT, false, 24, 0);
+                gl.enableVertexAttribArray(a3Uv);
+                gl.vertexAttribPointer(a3Uv, 2, gl.FLOAT, false, 24, 12);
+                gl.enableVertexAttribArray(a3Col);
+                gl.vertexAttribPointer(a3Col, 4, gl.UNSIGNED_BYTE, true, 24, 20);
+                gl.bindVertexArray(null);
+              }
+              mc.iCount = iBytes >> 2;
+            } else mc.iCount = 0;
+            mc.version = mVer;
+          }
+          if (!mc || mc.iCount <= 0) return;
+
+          let glTex = whiteTex3d;
+          if (texId > 0) {
+            const tVer = Mod._meme_web_get_3d_tex_version(texId);
+            if (tVer > 0) {
+              let tc = tex3dCache.get(texId);
+              if (!tc || tc.version !== tVer) {
+                const tw = Mod._meme_web_get_3d_tex_width(texId), th = Mod._meme_web_get_3d_tex_height(texId);
+                const tPtr = Mod._meme_web_get_3d_tex_rgba(texId), near = Mod._meme_web_get_3d_tex_nearest(texId);
+                if (!tc) { tc = { tex: gl.createTexture(), version: 0 }; tex3dCache.set(texId, tc); }
+                gl.bindTexture(gl.TEXTURE_2D, tc.tex);
+                const filt = near ? gl.NEAREST : gl.LINEAR;
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filt);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filt);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, tw, th, 0, gl.RGBA, gl.UNSIGNED_BYTE, Mod.HEAPU8.subarray(tPtr, tPtr + tw * th * 4));
+                tc.version = tVer;
+                state.lastTex = tc.tex;
+              }
+              if (tc) glTex = tc.tex;
+            }
+          }
+          if (state.lastTex !== glTex) {
+            gl.bindTexture(gl.TEXTURE_2D, glTex);
+            state.lastTex = glTex;
+          }
+          const modM = modelM4(mx, my, mz, ry, sc);
+          mulM4Into(tmpMvp3d, vp, modM);
+          gl.uniformMatrix4fv(u3Mvp, false, tmpMvp3d);
+          gl.uniformMatrix4fv(u3Model, false, modM);
+          if (mc.vao) {
+            gl.bindVertexArray(mc.vao);
+          } else {
+            gl.bindBuffer(gl.ARRAY_BUFFER, mc.vbo);
+            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mc.ibo);
+            gl.enableVertexAttribArray(a3Pos);
+            gl.vertexAttribPointer(a3Pos, 3, gl.FLOAT, false, 24, 0);
+            gl.enableVertexAttribArray(a3Uv);
+            gl.vertexAttribPointer(a3Uv, 2, gl.FLOAT, false, 24, 12);
+            gl.enableVertexAttribArray(a3Col);
+            gl.vertexAttribPointer(a3Col, 4, gl.UNSIGNED_BYTE, true, 24, 20);
+          }
+          gl.drawElements(gl.TRIANGLES, mc.iCount, gl.UNSIGNED_INT, 0);
+        };
+
+        const state3d = { lastTex: null };
+        for (let pi = 0; pi < totalPasses; pi++) {
+          let pSkyR, pSkyG, pSkyB, pCamX, pCamY, pCamZ, pYaw, pPitch, pFov, pNear, pFar, pFogS, pFogE;
+          let cmdN = 0, ciOff = 0, cfOff = 0, pLegacy = null;
+          if (useBin3d) {
+            const pf = Mod._meme_web_get_3d_pass_floats_ptr(pi) >> 2;
+            const F = Mod.HEAPF32;
+            pSkyR = F[pf]; pSkyG = F[pf+1]; pSkyB = F[pf+2];
+            pCamX = F[pf+3]; pCamY = F[pf+4]; pCamZ = F[pf+5];
+            pYaw = F[pf+6]; pPitch = F[pf+7]; pFov = F[pf+8];
+            pNear = F[pf+9]; pFar = F[pf+10]; pFogS = F[pf+11]; pFogE = F[pf+12];
+            cmdN = Mod._meme_web_get_3d_cmd_count(pi);
+            ciOff = Mod._meme_web_get_3d_cmd_ints_ptr(pi) >> 2;
+            cfOff = Mod._meme_web_get_3d_cmd_floats_ptr(pi) >> 2;
+          } else {
+            pLegacy = legacyPasses[pi];
+            pSkyR = pLegacy.skyR; pSkyG = pLegacy.skyG; pSkyB = pLegacy.skyB;
+            pCamX = pLegacy.camX; pCamY = pLegacy.camY; pCamZ = pLegacy.camZ;
+            pYaw = pLegacy.yaw; pPitch = pLegacy.pitch; pFov = pLegacy.fovDeg;
+            pNear = pLegacy.nearZ; pFar = pLegacy.farZ; pFogS = pLegacy.fogStart; pFogE = pLegacy.fogEnd;
+            cmdN = pLegacy.cmds.length;
+          }
+          const vp = mulM4Into(tmpVp3d, perspM4(pFov, aspect, pNear, pFar), viewM4(pCamX, pCamY, pCamZ, pYaw, pPitch));
+          gl.uniform3f(u3Cam, pCamX, pCamY, pCamZ);
+          gl.uniform3f(u3FogCol, pSkyR, pSkyG, pSkyB);
+          gl.uniform1f(u3FogS, pFogS);
+          gl.uniform1f(u3FogE, pFogE);
+          for (let mode = 0; mode <= 2; mode++) {
+            if (mode === 2) { gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false); }
+            else { gl.disable(gl.BLEND); gl.depthMask(true); }
+            gl.uniform1f(u3Cut, mode === 1 ? 1.0 : 0.0);
+            if (useBin3d) {
+              const I32 = Mod.HEAP32, F32 = Mod.HEAPF32;
+              for (let j = 0; j < cmdN; j++) {
+                const iBase = ciOff + j * 3;
+                if (I32[iBase + 2] !== mode) continue;
+                const fBase = cfOff + j * 5;
+                drawOne3dCmd(vp, I32[iBase], I32[iBase + 1], F32[fBase], F32[fBase + 1], F32[fBase + 2], F32[fBase + 3], F32[fBase + 4], state3d);
+              }
+            } else {
+              for (const dc of pLegacy.cmds) {
+                if (dc.mode !== mode) continue;
+                drawOne3dCmd(vp, dc.mesh, dc.tex, dc.mx, dc.my, dc.mz, dc.ry, dc.sc, state3d);
+              }
+            }
+          }
+        }
+        if (gl.bindVertexArray) gl.bindVertexArray(null);
+        gl.depthMask(true);
+        gl.disable(gl.DEPTH_TEST);
+      } else {
+        gl.clearColor(0.008, 0.024, 0.09, 1.0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.enable(gl.SCISSOR_TEST);
@@ -301,20 +591,66 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
   };
 
   window.Module = {
+    locateFile(path) {
+      return path + (path.endsWith(".wasm") ? ")HTML" + verQuery + R"HTML(" : "");
+    },
     onRuntimeInitialized() {
       Mod = window.Module;
       const splash = document.getElementById("meme-splash");
       if (splash) splash.remove();
       initGl();
-      if (Mod._meme_web_set_route) Mod.ccall("meme_web_set_route", "number", ["string"], [getBrowserRoute()]);
-      if (Mod._meme_web_start) Mod._meme_web_start();
-      if (Mod._meme_web_set_route) Mod.ccall("meme_web_set_route", "number", ["string"], [getBrowserRoute()]);
-      renderFrame();
-      const loop = () => {
-        if (Mod._meme_web_tick(16.67)) renderFrame();
+      const startWasmApp = () => {
+        if (Mod._meme_web_set_route) Mod.ccall("meme_web_set_route", "number", ["string"], [getBrowserRoute()]);
+        if (Mod._meme_web_start) Mod._meme_web_start();
+        if (Mod._meme_web_set_route) Mod.ccall("meme_web_set_route", "number", ["string"], [getBrowserRoute()]);
+        renderFrame();
+        let lastRaf = performance.now();
+        const loop = (now) => {
+          const curNow = now || performance.now();
+          const tFps = (Mod && Mod._meme_web_get_target_fps) ? Mod._meme_web_get_target_fps() : 0;
+          if (tFps > 0) {
+            const minFrameMs = (1000.0 / tFps) - 1.5;
+            if ((curNow - lastRaf) < minFrameMs) {
+              requestAnimationFrame(loop);
+              return;
+            }
+          }
+          const dt = Math.min(50.0, Math.max(1.0, curNow - lastRaf));
+          lastRaf = curNow;
+          if (navigator.getGamepads && Mod._meme_web_gamepad_update) {
+            const gps = navigator.getGamepads();
+            const g0 = gps && gps[0];
+            if (g0 && g0.connected) {
+              let mask = 0;
+              for (let i = 0; i < Math.min(16, g0.buttons.length); i++) if (g0.buttons[i] && g0.buttons[i].pressed) mask |= (1 << i);
+              const ax = (i) => (g0.axes && i < g0.axes.length) ? g0.axes[i] : 0.0;
+              Mod._meme_web_gamepad_update(0, 1, ax(0), ax(1), ax(2), ax(3), ax(4), ax(5), mask);
+            } else {
+              Mod._meme_web_gamepad_update(0, 0, 0, 0, 0, 0, 0, 0, 0);
+            }
+          }
+          if (Mod._meme_web_tick(dt)) renderFrame();
+          requestAnimationFrame(loop);
+        };
         requestAnimationFrame(loop);
       };
-      requestAnimationFrame(loop);
+      if (Mod.FS && Mod.IDBFS) {
+        try { Mod.FS.mkdir("/saves"); } catch (_) {}
+        try { Mod.FS.mkdir("/memefs"); } catch (_) {}
+        try {
+          Mod.FS.mount(Mod.IDBFS, {}, "/saves");
+          window.__memeIdbfsBusy = true;
+          Mod.FS.syncfs(true, () => {
+            try { Mod.FS.mkdir("/saves/data"); } catch (_) {}
+            try { Mod.FS.mkdir("/saves/cache"); } catch (_) {}
+            try { Mod.FS.mkdir("/saves/docs"); } catch (_) {}
+            window.__memeIdbfsBusy = false;
+            startWasmApp();
+          });
+          return;
+        } catch (_) { window.__memeIdbfsBusy = false; }
+      }
+      startWasmApp();
     }
   };
 
@@ -346,13 +682,17 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
   };
   canvas.addEventListener("pointermove", (e) => {
     if (!Mod) return;
+    if (Mod._meme_web_pointer_delta && (e.movementX || e.movementY)) {
+      Mod._meme_web_pointer_delta(e.movementX || 0, e.movementY || 0);
+    }
     const [px, py] = pt(e);
+    const inGameTouch = Mod._meme_web_is_game_touch_mode && Mod._meme_web_is_game_touch_mode();
     if (touchDrag.active && e.pointerId === touchDrag.id) {
       const dx = px - touchDrag.lastX;
       const dy = py - touchDrag.lastY;
       touchDrag.lastX = px;
       touchDrag.lastY = py;
-      if (Math.hypot(px - touchDrag.startX, py - touchDrag.startY) > 6) {
+      if (!inGameTouch && Math.hypot(px - touchDrag.startX, py - touchDrag.startY) > 6) {
         if (Mod._meme_web_scroll(px, py, dx / 28.0, dy / 28.0)) {
           touchDrag.scrolled = true;
           touchDrag.vx = touchDrag.vx * 0.55 + dx * 0.45;
@@ -363,34 +703,100 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
       }
       if (touchDrag.scrolled) return;
     }
-    if (Mod._meme_web_pointer_move(px, py)) renderFrame();
+    const isImm = !!(Mod._meme_web_is_immediate_mode && Mod._meme_web_is_immediate_mode());
+    if (Mod._meme_web_pointer_move(px, py) && !isImm) renderFrame();
   });
+  const pushTouches = (e, phaseCode) => {
+    if (!Mod || !Mod._meme_web_touch_event) return;
+    if (Mod._meme_web_is_game_touch_mode && Mod._meme_web_is_game_touch_mode() && e.cancelable) e.preventDefault();
+    const r = canvas.getBoundingClientRect();
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      const t = e.changedTouches[i];
+      Mod._meme_web_touch_event(t.identifier | 0, t.clientX - r.left, t.clientY - r.top, phaseCode);
+    }
+    if (!(Mod._meme_web_is_immediate_mode && Mod._meme_web_is_immediate_mode())) renderFrame();
+  };
+  canvas.addEventListener("touchstart", (e) => {
+    if (window.__memeUnlockAudio) window.__memeUnlockAudio();
+    pushTouches(e, 0);
+  }, { passive: false });
+  canvas.addEventListener("touchmove", (e) => pushTouches(e, 1), { passive: false });
+  canvas.addEventListener("touchend", (e) => pushTouches(e, 2), { passive: false });
+  canvas.addEventListener("touchcancel", (e) => pushTouches(e, 3), { passive: false });
+  let wantPtrLock = false;
+  document.addEventListener("pointerlockchange", () => {
+    const isLocked = (document.pointerLockElement === canvas);
+    if (!isLocked && document.pointerLockElement === null) {
+      wantPtrLock = false;
+    }
+    if (Mod && Mod._meme_web_set_pointer_locked) {
+      Mod._meme_web_set_pointer_locked(isLocked ? 1 : 0);
+    }
+  });
+  document.addEventListener("pointerlockerror", () => {
+    if (Mod && Mod._meme_web_set_pointer_locked) {
+      Mod._meme_web_set_pointer_locked(0);
+    }
+  });
+  const tryReqPtrLock = () => {
+    try {
+      if (canvas.requestPointerLock) {
+        const res = canvas.requestPointerLock();
+        if (res && typeof res.catch === "function") {
+          res.catch(() => {
+            if (Mod && Mod._meme_web_set_pointer_locked) Mod._meme_web_set_pointer_locked(0);
+          });
+        }
+      }
+    } catch (_) {}
+  };
+  window.__MEME_REQ_PTR_LOCK__ = (on) => {
+    wantPtrLock = !!on;
+    try {
+      if (on) {
+        tryReqPtrLock();
+      } else if (document.exitPointerLock) {
+        document.exitPointerLock();
+      }
+    } catch (_) {}
+  };
   canvas.addEventListener("pointerdown", (e) => {
+    if (window.__memeUnlockAudio) window.__memeUnlockAudio();
     if (!Mod) return;
     stopInertia();
     canvas.focus();
-    if (canvas.setPointerCapture) { try { canvas.setPointerCapture(e.pointerId); } catch (_) {} }
     const [px, py] = pt(e);
     if (e.pointerType !== "mouse") {
+      if (canvas.setPointerCapture) { try { canvas.setPointerCapture(e.pointerId); } catch (_) {} }
       touchDrag.active = true;
       touchDrag.id = e.pointerId;
       touchDrag.startX = touchDrag.lastX = px;
       touchDrag.startY = touchDrag.lastY = py;
       touchDrag.scrolled = false;
     }
+    const isImm = !!(Mod._meme_web_is_immediate_mode && Mod._meme_web_is_immediate_mode());
+    const locked = !!(Mod._meme_web_is_pointer_locked && Mod._meme_web_is_pointer_locked());
     Mod._meme_web_pointer_down(px, py, e.button, e.detail || 1);
-    renderFrame();
+    if (!isImm || !locked) renderFrame();
+  });
+  canvas.addEventListener("click", () => {
+    if (window.__memeUnlockAudio) window.__memeUnlockAudio();
+    if (wantPtrLock && document.pointerLockElement !== canvas) {
+      tryReqPtrLock();
+    }
   });
   canvas.addEventListener("pointerup", (e) => {
     if (!Mod) return;
     if (canvas.releasePointerCapture) { try { canvas.releasePointerCapture(e.pointerId); } catch (_) {} }
     const [px, py] = pt(e);
+    const isImm = !!(Mod._meme_web_is_immediate_mode && Mod._meme_web_is_immediate_mode());
+    const locked = !!(Mod._meme_web_is_pointer_locked && Mod._meme_web_is_pointer_locked());
     if (touchDrag.active && e.pointerId === touchDrag.id) {
       touchDrag.active = false;
       if (touchDrag.scrolled) {
         Mod._meme_web_pointer_up(-9999, -9999, e.button);
         touchDrag.scrolled = false;
-        renderFrame();
+        if (!isImm) renderFrame();
         if (Math.hypot(touchDrag.vx, touchDrag.vy) > 1.2) {
           touchDrag.raf = requestAnimationFrame(stepInertia);
         }
@@ -398,21 +804,25 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
       }
     }
     Mod._meme_web_pointer_up(px, py, e.button);
-    renderFrame();
+    if (!isImm || !locked) renderFrame();
   });
   canvas.addEventListener("pointercancel", (e) => {
     if (!Mod) return;
+    const isImm = !!(Mod._meme_web_is_immediate_mode && Mod._meme_web_is_immediate_mode());
     if (touchDrag.active && e.pointerId === touchDrag.id) {
       touchDrag.active = false;
       touchDrag.scrolled = false;
       stopInertia();
       Mod._meme_web_pointer_up(-9999, -9999, e.button);
-      renderFrame();
+      if (!isImm) renderFrame();
       return;
     }
     const [px, py] = pt(e);
     Mod._meme_web_pointer_up(px, py, e.button);
-    renderFrame();
+    if (!isImm) renderFrame();
+  });
+  canvas.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
   });
   canvas.addEventListener("wheel", (e) => {
     if (!Mod) return;
@@ -420,10 +830,27 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
     stopInertia();
     const [px, py] = pt(e);
     const unitScale = e.deltaMode === 1 ? 28.0 : (e.deltaMode === 2 ? Math.max(120, canvas.clientHeight) : 1.0);
-    if (Mod._meme_web_scroll(px, py, (-e.deltaX * unitScale) / 28.0, (-e.deltaY * unitScale) / 28.0)) renderFrame();
+    const isImm = !!(Mod._meme_web_is_immediate_mode && Mod._meme_web_is_immediate_mode());
+    if (Mod._meme_web_scroll(px, py, (-e.deltaX * unitScale) / 28.0, (-e.deltaY * unitScale) / 28.0) && !isImm) renderFrame();
   }, { passive: false });
   canvas.addEventListener("keydown", async (e) => {
+    if (window.__memeUnlockAudio) window.__memeUnlockAudio();
     if (!Mod) return;
+    if (e.key === "F11") {
+      e.preventDefault();
+      window.__memeF11HandledAt = performance.now();
+      try {
+        if (!document.fullscreenElement) {
+          if (document.documentElement.requestFullscreen) {
+            const p = document.documentElement.requestFullscreen();
+            if (p && typeof p.catch === "function") p.catch(() => {});
+          }
+        } else if (document.exitFullscreen) {
+          const p = document.exitFullscreen();
+          if (p && typeof p.catch === "function") p.catch(() => {});
+        }
+      } catch (_) {}
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v" && navigator.clipboard) {
       try {
         const clip = await navigator.clipboard.readText();
@@ -432,8 +859,9 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
     }
     const text = (e.key.length === 1 && !e.ctrlKey && !e.metaKey) ? e.key : "";
     if (e.key === "Tab" || e.key === "Backspace" || e.key === " " || e.key === "Enter" || e.key === "ArrowUp" || e.key === "ArrowDown") e.preventDefault();
+    const isImm = !!(Mod._meme_web_is_immediate_mode && Mod._meme_web_is_immediate_mode());
     if (Mod.ccall("meme_web_key_event", "number", ["string", "string", "number", "number", "number", "number"],
-        [e.key, text, e.shiftKey ? 1 : 0, e.ctrlKey ? 1 : 0, e.altKey ? 1 : 0, e.metaKey ? 1 : 0])) {
+        [e.key, text, e.shiftKey ? 1 : 0, e.ctrlKey ? 1 : 0, e.altKey ? 1 : 0, e.metaKey ? 1 : 0]) && !isImm) {
       renderFrame();
     }
     if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === "c" || e.key.toLowerCase() === "x") && navigator.clipboard) {
@@ -442,6 +870,10 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
         if (out) await navigator.clipboard.writeText(out);
       } catch (_) {}
     }
+  });
+  canvas.addEventListener("keyup", (e) => {
+    if (!Mod || !Mod._meme_web_key_up_str) return;
+    Mod.ccall("meme_web_key_up_str", null, ["string"], [e.key]);
   });
   window.addEventListener("resize", renderFrame);
 })();
@@ -536,7 +968,7 @@ MEME_WEB_EXPORT inline int meme_web_pointer_move(float x, float y) {
     auto *s = MemeWebHost::g_activeSession;
     if (!s) return 0;
     bool ch = s->handlePointerMove(x, y);
-    if (ch && MemeWebHost::g_rerenderFn) MemeWebHost::g_rerenderFn();
+    if (ch && !s->isImmediateMode && MemeWebHost::g_rerenderFn) MemeWebHost::g_rerenderFn();
     return ch ? 1 : 0;
 }
 
@@ -544,7 +976,7 @@ MEME_WEB_EXPORT inline int meme_web_pointer_down(float x, float y, int btn, int 
     auto *s = MemeWebHost::g_activeSession;
     if (!s) return 0;
     bool ch = s->handlePointerDown(x, y, btn, clicks);
-    if (MemeWebHost::g_rerenderFn) MemeWebHost::g_rerenderFn();
+    if (!s->isImmediateMode && MemeWebHost::g_rerenderFn) MemeWebHost::g_rerenderFn();
     return ch ? 1 : 0;
 }
 
@@ -552,7 +984,7 @@ MEME_WEB_EXPORT inline int meme_web_pointer_up(float x, float y, int btn) {
     auto *s = MemeWebHost::g_activeSession;
     if (!s) return 0;
     bool ch = s->handlePointerUp(x, y, btn);
-    if (MemeWebHost::g_rerenderFn) MemeWebHost::g_rerenderFn();
+    if (!s->isImmediateMode && MemeWebHost::g_rerenderFn) MemeWebHost::g_rerenderFn();
     return ch ? 1 : 0;
 }
 
@@ -560,7 +992,7 @@ MEME_WEB_EXPORT inline int meme_web_scroll(float x, float y, float dx, float dy)
     auto *s = MemeWebHost::g_activeSession;
     if (!s) return 0;
     bool ch = s->handleScroll(x, y, dx, dy);
-    if (ch && MemeWebHost::g_rerenderFn) MemeWebHost::g_rerenderFn();
+    if (ch && !s->isImmediateMode && MemeWebHost::g_rerenderFn) MemeWebHost::g_rerenderFn();
     return ch ? 1 : 0;
 }
 
@@ -574,17 +1006,232 @@ MEME_WEB_EXPORT inline int meme_web_key_event(const char *key, const char *text,
     kev.ctrl = ctrl != 0;
     kev.alt = alt != 0;
     kev.meta = meta != 0;
-    bool ch = s->handleKeyEvent(kev);
-    if (ch && MemeWebHost::g_rerenderFn) MemeWebHost::g_rerenderFn();
+    s->input.recordKeyDown(kev.key);
+    bool ch = s->handleKeyEvent(kev) || s->isImmediateMode;
+    if (ch && !s->isImmediateMode && MemeWebHost::g_rerenderFn) MemeWebHost::g_rerenderFn();
     return ch ? 1 : 0;
+}
+
+MEME_WEB_EXPORT inline void meme_web_key_up_str(const char *key) {
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s || !key) return;
+    s->input.recordKeyUp(key);
+    s->needsRender = true;
+}
+
+MEME_WEB_EXPORT inline void meme_web_pointer_delta(double dx, double dy) {
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s) return;
+    s->input.mouseDeltaX += dx;
+    s->input.mouseDeltaY += dy;
+}
+
+MEME_WEB_EXPORT inline void meme_web_set_pointer_locked(int locked) {
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s) return;
+    s->input.pointerLocked = (locked != 0);
+}
+
+MEME_WEB_EXPORT inline int meme_web_is_pointer_locked() {
+    auto *s = MemeWebHost::g_activeSession;
+    return (s && s->input.pointerLocked) ? 1 : 0;
+}
+
+MEME_WEB_EXPORT inline int meme_web_is_game_touch_mode() {
+    auto *s = MemeWebHost::g_activeSession;
+    return (s && s->input.gameTouchMode) ? 1 : 0;
+}
+
+MEME_WEB_EXPORT inline void meme_web_touch_event(int id, double x, double y, int phaseCode) {
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s) return;
+    const char *ph = phaseCode == 0 ? "down" : (phaseCode == 1 ? "move" : (phaseCode == 2 ? "up" : "cancel"));
+    bool found = false;
+    for (auto &tp : s->input.touches) {
+        if (tp.id == static_cast<int64_t>(id)) {
+            tp.dx += (x - tp.x); tp.dy += (y - tp.y);
+            tp.x = x; tp.y = y; tp.phase = ph;
+            found = true; break;
+        }
+    }
+    if (!found) {
+        MemeUI::UiInputState::TouchPoint nt;
+        nt.id = static_cast<int64_t>(id); nt.x = x; nt.y = y; nt.phase = ph;
+        s->input.touches.push_back(std::move(nt));
+    }
+    s->needsRender = true;
+}
+
+MEME_WEB_EXPORT inline void meme_web_gamepad_update(int id, int connected, double a0, double a1, double a2, double a3, double a4, double a5, int btnMask) {
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s) return;
+    if (!connected) { s->input.gamepads.clear(); return; }
+    if (s->input.gamepads.empty()) s->input.gamepads.resize(1);
+    auto &gp = s->input.gamepads[0];
+    gp.id = id; gp.connected = true;
+    gp.axes = {a0, a1, a2, a3, a4, a5};
+    gp.buttons.resize(16);
+    for (int i = 0; i < 16; ++i) gp.buttons[static_cast<size_t>(i)] = ((btnMask >> i) & 1) != 0;
+}
+
+MEME_WEB_EXPORT inline const char *meme_web_get_3d_passes_json() {
+    static std::string s_json;
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s || s->gfxPasses.empty()) { s_json = "[]"; return s_json.c_str(); }
+    std::ostringstream oss;
+    oss << "[";
+    for (size_t i = 0; i < s->gfxPasses.size(); ++i) {
+        const auto &p = s->gfxPasses[i];
+        if (i > 0) oss << ",";
+        oss << "{\"skyR\":" << p.skyR << ",\"skyG\":" << p.skyG << ",\"skyB\":" << p.skyB
+            << ",\"camX\":" << p.camX << ",\"camY\":" << p.camY << ",\"camZ\":" << p.camZ
+            << ",\"yaw\":" << p.yaw << ",\"pitch\":" << p.pitch << ",\"fovDeg\":" << p.fovDeg
+            << ",\"nearZ\":" << p.nearZ << ",\"farZ\":" << p.farZ
+            << ",\"fogStart\":" << p.fogStart << ",\"fogEnd\":" << p.fogEnd << ",\"cmds\":[";
+        for (size_t j = 0; j < p.drawCmds.size(); ++j) {
+            const auto &c = p.drawCmds[j];
+            if (j > 0) oss << ",";
+            oss << "{\"mesh\":" << c.meshId << ",\"tex\":" << c.texId
+                << ",\"mx\":" << c.modelX << ",\"my\":" << c.modelY << ",\"mz\":" << c.modelZ
+                << ",\"ry\":" << c.rotY << ",\"sc\":" << c.scale << ",\"mode\":" << c.passMode << "}";
+        }
+        oss << "]}";
+    }
+    oss << "]";
+    s_json = oss.str();
+    return s_json.c_str();
+}
+
+MEME_WEB_EXPORT inline int meme_web_get_3d_tex_version(int texId) {
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s) return 0;
+    auto it = s->gfxTextures.find(texId);
+    return it == s->gfxTextures.end() ? 0 : static_cast<int>(it->second.version);
+}
+MEME_WEB_EXPORT inline int meme_web_get_3d_tex_width(int texId) {
+    auto *s = MemeWebHost::g_activeSession;
+    auto it = s ? s->gfxTextures.find(texId) : decltype(s->gfxTextures.end()){};
+    return (!s || it == s->gfxTextures.end()) ? 0 : it->second.width;
+}
+MEME_WEB_EXPORT inline int meme_web_get_3d_tex_height(int texId) {
+    auto *s = MemeWebHost::g_activeSession;
+    auto it = s ? s->gfxTextures.find(texId) : decltype(s->gfxTextures.end()){};
+    return (!s || it == s->gfxTextures.end()) ? 0 : it->second.height;
+}
+MEME_WEB_EXPORT inline int meme_web_get_3d_tex_nearest(int texId) {
+    auto *s = MemeWebHost::g_activeSession;
+    auto it = s ? s->gfxTextures.find(texId) : decltype(s->gfxTextures.end()){};
+    return (!s || it == s->gfxTextures.end() || it->second.nearestFilter) ? 1 : 0;
+}
+MEME_WEB_EXPORT inline const uint8_t *meme_web_get_3d_tex_rgba(int texId) {
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s) return nullptr;
+    auto it = s->gfxTextures.find(texId);
+    return (it == s->gfxTextures.end() || it->second.rgba.empty()) ? nullptr : it->second.rgba.data();
+}
+MEME_WEB_EXPORT inline int meme_web_get_3d_mesh_version(int meshId) {
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s) return 0;
+    auto it = s->gfxMeshes.find(meshId);
+    return it == s->gfxMeshes.end() ? 0 : static_cast<int>(it->second.version);
+}
+MEME_WEB_EXPORT inline const void *meme_web_get_3d_vertex_ptr(int meshId) {
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s) return nullptr;
+    auto it = s->gfxMeshes.find(meshId);
+    return (it == s->gfxMeshes.end() || it->second.vertexBytes.empty()) ? nullptr : it->second.vertexBytes.data();
+}
+MEME_WEB_EXPORT inline int meme_web_get_3d_vertex_bytes(int meshId) {
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s) return 0;
+    auto it = s->gfxMeshes.find(meshId);
+    return it == s->gfxMeshes.end() ? 0 : static_cast<int>(it->second.vertexBytes.size());
+}
+MEME_WEB_EXPORT inline const void *meme_web_get_3d_index_ptr(int meshId) {
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s) return nullptr;
+    auto it = s->gfxMeshes.find(meshId);
+    return (it == s->gfxMeshes.end() || it->second.indexBytes.empty()) ? nullptr : it->second.indexBytes.data();
+}
+MEME_WEB_EXPORT inline int meme_web_get_3d_index_bytes(int meshId) {
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s) return 0;
+    auto it = s->gfxMeshes.find(meshId);
+    return it == s->gfxMeshes.end() ? 0 : static_cast<int>(it->second.indexBytes.size());
+}
+
+MEME_WEB_EXPORT inline int meme_web_is_immediate_mode() {
+    auto *s = MemeWebHost::g_activeSession;
+    return (s && s->isImmediateMode) ? 1 : 0;
+}
+
+MEME_WEB_EXPORT inline int meme_web_get_3d_pass_count() {
+    auto *s = MemeWebHost::g_activeSession;
+    return s ? static_cast<int>(s->gfxPasses.size()) : 0;
+}
+
+MEME_WEB_EXPORT inline const float *meme_web_get_3d_pass_floats_ptr(int passIdx) {
+    static float s_pf[13];
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s || passIdx < 0 || static_cast<size_t>(passIdx) >= s->gfxPasses.size()) {
+        std::memset(s_pf, 0, sizeof(s_pf));
+        return s_pf;
+    }
+    const auto &p = s->gfxPasses[static_cast<size_t>(passIdx)];
+    s_pf[0] = p.skyR; s_pf[1] = p.skyG; s_pf[2] = p.skyB;
+    s_pf[3] = p.camX; s_pf[4] = p.camY; s_pf[5] = p.camZ;
+    s_pf[6] = p.yaw;  s_pf[7] = p.pitch; s_pf[8] = p.fovDeg;
+    s_pf[9] = p.nearZ; s_pf[10] = p.farZ; s_pf[11] = p.fogStart; s_pf[12] = p.fogEnd;
+    return s_pf;
+}
+
+MEME_WEB_EXPORT inline int meme_web_get_3d_cmd_count(int passIdx) {
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s || passIdx < 0 || static_cast<size_t>(passIdx) >= s->gfxPasses.size()) return 0;
+    return static_cast<int>(s->gfxPasses[static_cast<size_t>(passIdx)].drawCmds.size());
+}
+
+MEME_WEB_EXPORT inline const int32_t *meme_web_get_3d_cmd_ints_ptr(int passIdx) {
+    static std::vector<int32_t> s_ci;
+    s_ci.clear();
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s || passIdx < 0 || static_cast<size_t>(passIdx) >= s->gfxPasses.size()) return nullptr;
+    const auto &cmds = s->gfxPasses[static_cast<size_t>(passIdx)].drawCmds;
+    s_ci.reserve(cmds.size() * 3);
+    for (const auto &c : cmds) {
+        s_ci.push_back(static_cast<int32_t>(c.meshId));
+        s_ci.push_back(static_cast<int32_t>(c.texId));
+        s_ci.push_back(static_cast<int32_t>(c.passMode));
+    }
+    return s_ci.empty() ? nullptr : s_ci.data();
+}
+
+MEME_WEB_EXPORT inline const float *meme_web_get_3d_cmd_floats_ptr(int passIdx) {
+    static std::vector<float> s_cf;
+    s_cf.clear();
+    auto *s = MemeWebHost::g_activeSession;
+    if (!s || passIdx < 0 || static_cast<size_t>(passIdx) >= s->gfxPasses.size()) return nullptr;
+    const auto &cmds = s->gfxPasses[static_cast<size_t>(passIdx)].drawCmds;
+    s_cf.reserve(cmds.size() * 5);
+    for (const auto &c : cmds) {
+        s_cf.push_back(c.modelX);
+        s_cf.push_back(c.modelY);
+        s_cf.push_back(c.modelZ);
+        s_cf.push_back(c.rotY);
+        s_cf.push_back(c.scale);
+    }
+    return s_cf.empty() ? nullptr : s_cf.data();
 }
 
 MEME_WEB_EXPORT inline int meme_web_tick(double deltaMs) {
     auto *s = MemeWebHost::g_activeSession;
     if (!s) return 0;
-    bool ch = s->tick(deltaMs) || s->isImmediateMode || s->needsRender;
-    if (ch && MemeWebHost::g_rerenderFn) MemeWebHost::g_rerenderFn();
-    return ch ? 1 : 0;
+    return (s->tick(deltaMs) || s->isImmediateMode || s->needsRender) ? 1 : 0;
+}
+
+MEME_WEB_EXPORT inline int meme_web_get_target_fps() {
+    auto *s = MemeWebHost::g_activeSession;
+    return s ? s->targetFps : 0;
 }
 
 MEME_WEB_EXPORT inline void meme_web_set_clipboard(const char *txt) {

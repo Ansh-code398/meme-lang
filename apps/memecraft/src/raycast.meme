@@ -1,0 +1,66 @@
+// apps/memecraft/src/raycast.meme
+// Fast 3D DDA voxel raycast returning hit coordinates and placement face normal
+
+import "math";
+import "./blocks.meme" as blocks;
+
+fn castRay(worldGetFn, ox, oy, oz, dx, dy, dz, maxDist) {
+    let len = math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (len < 0.0001) {
+        return {"hit": jhooth, "bx": 0, "by": 0, "bz": 0, "nx": 0, "ny": 0, "nz": 0, "blockId": 0, "dist": 0.0};
+    }
+    let rx = dx / len;
+    let ry = dy / len;
+    let rz = dz / len;
+
+    let bx = math.floor(ox);
+    let by = math.floor(oy);
+    let bz = math.floor(oz);
+
+    let stepX = (rx >= 0.0) ? 1 : -1;
+    let stepY = (ry >= 0.0) ? 1 : -1;
+    let stepZ = (rz >= 0.0) ? 1 : -1;
+
+    let tDeltaX = (math.abs(rx) > 0.00001) ? (1.0 / math.abs(rx)) : 1000000.0;
+    let tDeltaY = (math.abs(ry) > 0.00001) ? (1.0 / math.abs(ry)) : 1000000.0;
+    let tDeltaZ = (math.abs(rz) > 0.00001) ? (1.0 / math.abs(rz)) : 1000000.0;
+
+    let tMaxX = (rx >= 0.0) ? ((bx + 1.0 - ox) * tDeltaX) : ((ox - bx) * tDeltaX);
+    let tMaxY = (ry >= 0.0) ? ((by + 1.0 - oy) * tDeltaY) : ((oy - by) * tDeltaY);
+    let tMaxZ = (rz >= 0.0) ? ((bz + 1.0 - oz) * tDeltaZ) : ((oz - bz) * tDeltaZ);
+
+    let nx = 0;
+    let ny = 0;
+    let nz = 0;
+    let dist = 0.0;
+
+    for step in 0..96 {
+        if (dist > maxDist) {
+            break;
+        }
+        if (tMaxX < tMaxY && tMaxX < tMaxZ) {
+            bx = bx + stepX;
+            dist = tMaxX;
+            tMaxX = tMaxX + tDeltaX;
+            nx = -stepX; ny = 0; nz = 0;
+        } else if (tMaxY < tMaxZ) {
+            by = by + stepY;
+            dist = tMaxY;
+            tMaxY = tMaxY + tDeltaY;
+            nx = 0; ny = -stepY; nz = 0;
+        } else {
+            bz = bz + stepZ;
+            dist = tMaxZ;
+            tMaxZ = tMaxZ + tDeltaZ;
+            nx = 0; ny = 0; nz = -stepZ;
+        }
+        if (dist > maxDist) {
+            break;
+        }
+        let bid = worldGetFn(bx, by, bz);
+        if (bid > 0 && !blocks.isFluid(bid)) {
+            return {"hit": sach, "bx": bx, "by": by, "bz": bz, "nx": nx, "ny": ny, "nz": nz, "blockId": bid, "dist": dist};
+        }
+    }
+    return {"hit": jhooth, "bx": 0, "by": 0, "bz": 0, "nx": 0, "ny": 0, "nz": 0, "blockId": 0, "dist": maxDist};
+}

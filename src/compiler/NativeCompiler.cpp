@@ -91,7 +91,7 @@ bool ensurePchReady(const CompileOptions &options, std::filesystem::path &outPch
     }
 
     if (needsBuild) {
-        std::string optFlag = options.optimize ? "-O3 -DNDEBUG -DMEME_NO_DEPTH_GUARD" : "-O0";
+        std::string optFlag = options.optimize ? "-O3" : "-O0";
         std::string pchCmd = "clang++ -std=c++20 " + optFlag + " -I. -x c++-header \"" +
                              headerPath.string() + "\" -o \"" + outPchPath.string() + "\" 2>&1";
         FILE *pipe = popen(pchCmd.c_str(), "r");
@@ -121,8 +121,9 @@ private:
     std::unordered_set<std::string> knownClassMethods;
     std::unordered_set<std::string> topLevelVars;
     std::vector<std::unordered_set<std::string>> scopeDeclaredVars;
-    std::unordered_map<std::string, std::string> renamedImports;
+    std::unordered_map<std::string, std::string> renamedImports = {{"random", "m_random"}};
     std::unordered_set<std::string> emittedPass0NamedImports;
+    std::unordered_set<std::string> uiFileModuleAliases;
     bool programUsesUi = false;
     bool programUsesEval = false;
     bool programUsesJsBridge = false;
@@ -143,9 +144,9 @@ private:
     static bool isCollidingGlobalSymbol(const std::string &n) {
         static const std::unordered_set<std::string> kColl = {
             "os", "select", "sys", "systumm", "env", "file", "json", "csv",
-            "net", "socket", "math", "samay", "itertools", "app", "native",
-            "platform", "permissions", "perms", "ui", "view", "gui", "egui",
-            "bind", "connect", "accept", "close", "read", "write", "time"
+            "net", "socket", "math", "hisab", "random", "tukka", "samay", "itertools",
+            "app", "native", "platform", "permissions", "perms", "ui", "view", "gui",
+            "egui", "bind", "connect", "accept", "close", "read", "write", "time"
         };
         return kColl.count(n) > 0;
     }
@@ -157,8 +158,8 @@ private:
         return sanitizeIdentifier(n);
     }
     std::unordered_set<std::string> knownModuleAliases = {
-        "samay", "itertools", "math", "sys", "systumm", "os", "file", "fs",
-        "env", "paryavaran", "dotenv", "json", "csv", "dhaga", "thread",
+        "samay", "itertools", "math", "hisab", "m_random", "tukka", "sys", "systumm", "os",
+        "file", "fs", "env", "paryavaran", "dotenv", "json", "csv", "dhaga", "thread",
         "net", "socket", "m_socket"
     };
     std::unordered_set<std::string> currentClassTypedFields;
@@ -213,10 +214,13 @@ private:
                 isRefParam = true;
             } else {
                 std::string t = type->name;
-                if (t == "int" || t == "int64" || t == "ank") { raw = "int64_t"; isRefParam = false; }
-                else if (t == "float" || t == "float64" || t == "point" || t == "point_wala") { raw = "double"; isRefParam = false; }
-                else if (t == "bool" || t == "sach" || t == "sahi_galat") { raw = "bool"; isRefParam = false; }
-                else if (t == "str" || t == "string" || t == "bol") { raw = "std::string"; isRefParam = true; }
+                if (t == "int" || t == "int64" || t == "ank" || t == "bada_ank") { raw = "int64_t"; isRefParam = false; }
+                else if (t == "int32" || t == "ank32" || t == "i32") { raw = "int32_t"; isRefParam = false; }
+                else if (t == "byte" || t == "chota_ank" || t == "u8") { raw = "uint8_t"; isRefParam = false; }
+                else if (t == "float32" || t == "f32") { raw = "float"; isRefParam = false; }
+                else if (t == "float" || t == "float64" || t == "point" || t == "point_wala" || t == "dashamlav") { raw = "double"; isRefParam = false; }
+                else if (t == "bool" || t == "sach" || t == "sahi_galat" || t == "faisla") { raw = "bool"; isRefParam = false; }
+                else if (t == "str" || t == "string" || t == "bol" || t == "shabd") { raw = "std::string"; isRefParam = true; }
                 else { raw = "MemeValue"; isRefParam = true; }
             }
             break;
@@ -392,6 +396,7 @@ public:
         }
         if (auto *g = dynamic_cast<const GetExpr *>(expr)) return detectUiInExpr(g->object.get());
         if (auto *a = dynamic_cast<const AssignExpr *>(expr)) return detectUiInExpr(a->value.get());
+        if (auto *ca = dynamic_cast<const CompoundAssignExpr *>(expr)) return detectUiInExpr(ca->target.get()) || detectUiInExpr(ca->value.get());
         if (auto *da = dynamic_cast<const DestructureAssignExpr *>(expr)) return detectUiInExpr(da->value.get());
         if (auto *arr = dynamic_cast<const ArrayLiteralExpr *>(expr)) {
             for (const auto &el : arr->elements) if (detectUiInExpr(el.get())) return true;
@@ -455,6 +460,7 @@ public:
         }
         if (auto *g = dynamic_cast<const GetExpr *>(expr)) return detectEvalInExpr(g->object.get());
         if (auto *a = dynamic_cast<const AssignExpr *>(expr)) return detectEvalInExpr(a->value.get());
+        if (auto *ca = dynamic_cast<const CompoundAssignExpr *>(expr)) return detectEvalInExpr(ca->target.get()) || detectEvalInExpr(ca->value.get());
         if (auto *da = dynamic_cast<const DestructureAssignExpr *>(expr)) return detectEvalInExpr(da->value.get());
         if (auto *arr = dynamic_cast<const ArrayLiteralExpr *>(expr)) {
             for (const auto &el : arr->elements) if (detectEvalInExpr(el.get())) return true;
@@ -651,11 +657,12 @@ public:
         }
         if (auto *e = dynamic_cast<const FloatExpr *>(expr)) {
             std::ostringstream oss;
-            oss << std::setprecision(17) << e->value;
+            oss << std::setprecision(e->isFloat32 ? 9 : 17) << e->value;
             std::string s = oss.str();
             if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
                 s += ".0";
             }
+            if (e->isFloat32) s += "f";
             return s;
         }
         if (auto *e = dynamic_cast<const BoolExpr *>(expr)) {
@@ -668,7 +675,7 @@ public:
             return "nullptr";
         }
         if (auto *e = dynamic_cast<const ByteExpr *>(expr)) {
-            return "MemeValue(static_cast<int64_t>(" + std::to_string(static_cast<int>(e->value)) + "))";
+            return "static_cast<uint8_t>(" + std::to_string(static_cast<int>(e->value)) + ")";
         }
         if (auto *e = dynamic_cast<const BytesExpr *>(expr)) {
             std::string bytesList;
@@ -687,7 +694,49 @@ public:
         if (auto *e = dynamic_cast<const AssignExpr *>(expr)) {
             return "meme_assign(" + sanitizeIdentifier(e->name) + ", " + generateExpr(e->value.get()) + ")";
         }
+        if (auto *ca = dynamic_cast<const CompoundAssignExpr *>(expr)) {
+            std::string lhsExpr;
+            if (auto *ident = dynamic_cast<const IdentifierExpr *>(ca->target.get())) {
+                lhsExpr = resolveVarOrImportName(ident->name);
+            } else if (auto *get = dynamic_cast<const GetExpr *>(ca->target.get())) {
+                std::string objStr = generateExpr(get->object.get());
+                std::string prop = sanitizeIdentifier(get->name);
+                lhsExpr = (objStr == "this") ? ("this->" + prop) : (knownClassFields.count(prop) ? (objStr + "->" + prop) : ("meme_index(" + objStr + ", \"" + escapeString(get->name) + "\")"));
+            } else if (auto *scoped = dynamic_cast<const ScopedAccessExpr *>(ca->target.get())) {
+                lhsExpr = "meme_index(" + generateExpr(scoped->scope.get()) + ", \"" + escapeString(scoped->member) + "\")";
+            } else if (auto *idx = dynamic_cast<const IndexExpr *>(ca->target.get())) {
+                std::string tgt = generateExpr(idx->target.get());
+                std::string idxStr = generateExpr(idx->index.get());
+                if (auto *se = dynamic_cast<const StringExpr *>(idx->index.get())) {
+                    idxStr = "\"" + escapeString(se->value) + "\"";
+                }
+                lhsExpr = "meme_index(" + tgt + ", " + idxStr + ")";
+            } else if (auto *deref = dynamic_cast<const DerefExpr *>(ca->target.get())) {
+                lhsExpr = "(*(" + generateExpr(deref->operand.get()) + "))";
+            } else {
+                lhsExpr = generateExpr(ca->target.get());
+            }
+
+            std::string helper;
+            switch (ca->op.type) {
+            case TokenType::BIT_AND_ASSIGN: helper = "meme_compound_bit_and"; break;
+            case TokenType::BIT_OR_ASSIGN:  helper = "meme_compound_bit_or";  break;
+            case TokenType::BIT_XOR_ASSIGN: helper = "meme_compound_bit_xor"; break;
+            case TokenType::SHL_ASSIGN:     helper = "meme_compound_shl";     break;
+            case TokenType::SHR_ASSIGN:     helper = "meme_compound_shr";     break;
+            case TokenType::PLUS_ASSIGN:    helper = "meme_compound_add";     break;
+            case TokenType::MINUS_ASSIGN:   helper = "meme_compound_sub";     break;
+            case TokenType::MUL_ASSIGN:     helper = "meme_compound_mul";     break;
+            case TokenType::DIV_ASSIGN:     helper = "meme_compound_div";     break;
+            case TokenType::MOD_ASSIGN:     helper = "meme_compound_mod";     break;
+            default:                        helper = "meme_compound_add";     break;
+            }
+            return "([&]() { auto _rhs = (" + generateExpr(ca->value.get()) + "); return " + helper + "(" + lhsExpr + ", _rhs); })()";
+        }
         if (auto *e = dynamic_cast<const UnaryExpr *>(expr)) {
+            if (e->op.type == TokenType::BIT_NOT) {
+                return "meme_bit_not(" + generateExpr(e->operand.get()) + ")";
+            }
             std::string opStr;
             if (e->op.type == TokenType::MINUS) opStr = "-";
             else if (e->op.type == TokenType::NOT) opStr = "!";
@@ -711,13 +760,18 @@ public:
             if (e->op.type == TokenType::YA && !isPureBoolOrCmp(e->right.get())) {
                 return "([&]() -> MemeValue { MemeValue _lv = MemeValue(" + generateExpr(e->left.get()) + "); return is_truthy(_lv) ? _lv : MemeValue(" + generateExpr(e->right.get()) + "); })()";
             }
+            if (e->op.type == TokenType::BIT_AND) return "meme_bit_and(" + generateExpr(e->left.get()) + ", " + generateExpr(e->right.get()) + ")";
+            if (e->op.type == TokenType::BIT_OR)  return "meme_bit_or("  + generateExpr(e->left.get()) + ", " + generateExpr(e->right.get()) + ")";
+            if (e->op.type == TokenType::BIT_XOR) return "meme_bit_xor(" + generateExpr(e->left.get()) + ", " + generateExpr(e->right.get()) + ")";
+            if (e->op.type == TokenType::SHL)     return "meme_bit_shl(" + generateExpr(e->left.get()) + ", " + generateExpr(e->right.get()) + ")";
+            if (e->op.type == TokenType::SHR)     return "meme_bit_shr(" + generateExpr(e->left.get()) + ", " + generateExpr(e->right.get()) + ")";
+            if (e->op.type == TokenType::PLUS)  return "meme_add(" + generateExpr(e->left.get()) + ", " + generateExpr(e->right.get()) + ")";
+            if (e->op.type == TokenType::MINUS) return "meme_sub(" + generateExpr(e->left.get()) + ", " + generateExpr(e->right.get()) + ")";
+            if (e->op.type == TokenType::MULTIPLY) return "meme_mul(" + generateExpr(e->left.get()) + ", " + generateExpr(e->right.get()) + ")";
+            if (e->op.type == TokenType::DIVIDE) return "meme_div(" + generateExpr(e->left.get()) + ", " + generateExpr(e->right.get()) + ")";
+            if (e->op.type == TokenType::MOD) return "meme_mod(" + generateExpr(e->left.get()) + ", " + generateExpr(e->right.get()) + ")";
             std::string opStr;
             switch (e->op.type) {
-            case TokenType::PLUS: opStr = "+"; break;
-            case TokenType::MINUS: opStr = "-"; break;
-            case TokenType::MULTIPLY: opStr = "*"; break;
-            case TokenType::DIVIDE: opStr = "/"; break;
-            case TokenType::MOD: opStr = "%"; break;
             case TokenType::LESS_THAN: opStr = "<"; break;
             case TokenType::LESS_THAN_EQUAL: opStr = "<="; break;
             case TokenType::GREATER_THAN: opStr = ">"; break;
@@ -917,6 +971,9 @@ public:
                     method == "write_i32_be" || method == "write_i32_le" ||
                     method == "read_f64_be" || method == "read_f64_le" ||
                     method == "write_f64_be" || method == "write_f64_le" ||
+                    method == "read_f32_le" || method == "write_f32_le" ||
+                    method == "push_u16_le" || method == "push_u32_le" || method == "push_f32_le" ||
+                    method == "reserve" || method == "clear" || method == "fill" ||
                     method == "to_hex" || method == "from_hex" || method == "to_string" ||
                     method == "read_bytes" || method == "padh_bytes" ||
                     method == "write_bytes" || method == "likh_bytes") {
@@ -1095,6 +1152,10 @@ public:
             return ss;
         }
         if (auto *e = dynamic_cast<const AddressOfExpr *>(expr)) {
+            if (!isLValue(e->operand.get())) {
+                throw std::runtime_error("Line " + std::to_string(e->line) +
+                    ": Doglapan! Sirf variable ya memory location ka patta liya ja sakta hai, temporary rvalue ka nahi!");
+            }
             return "(&" + generateExpr(e->operand.get()) + ")";
         }
         if (auto *e = dynamic_cast<const DerefExpr *>(expr)) {
@@ -1107,8 +1168,8 @@ public:
             return "std::move(" + generateExpr(e->operand.get()) + ")";
         }
         if (auto *e = dynamic_cast<const TernaryExpr *>(expr)) {
-            return "MEME_TERNARY(" + generateExpr(e->condition.get()) + ", " +
-                   generateExpr(e->thenBranch.get()) + ", " + generateExpr(e->elseBranch.get()) + ")";
+            return "(meme_ternary_eval(is_truthy((" + generateExpr(e->condition.get()) + ")), [&]() { return (" +
+                   generateExpr(e->thenBranch.get()) + "); }, [&]() { return (" + generateExpr(e->elseBranch.get()) + "); }))";
         }
         if (auto *e = dynamic_cast<const MapLiteralExpr *>(expr)) {
             bool hasSpread = false;
@@ -1380,6 +1441,13 @@ public:
             std::string varName = sanitizeIdentifier(v->name);
             if (inMainPass && topLevelVars.count(v->name)) {
                 if (v->initializer) {
+                    if (v->typeAnnotation) {
+                        std::string cppT = toCppType(v->typeAnnotation);
+                        if (cppT != "MemeValue") {
+                            out << indent() << varName << " = meme_cast<" << cppT << ">(" << generateExpr(v->initializer.get()) << ");\n";
+                            return;
+                        }
+                    }
                     out << indent() << varName << " = MemeValue(" << generateExpr(v->initializer.get()) << ");\n";
                 }
                 return;
@@ -1934,9 +2002,25 @@ public:
                 if (alias != "itertools") {
                     out << indent() << "auto &" << alias << " = itertools;\n";
                 }
-            } else if (imp->path == "math") {
-                if (alias != "math") {
+            } else if (imp->path == "math" || imp->path == "hisab") {
+                if (!imp->namedImports.empty()) {
+                    for (const auto &ni : imp->namedImports) {
+                        std::string targetSym = "_imp_math_" + sanitizeIdentifier(ni);
+                        renamedImports[ni] = targetSym;
+                        out << indent() << "MemeValue " << targetSym << " = math_export(\"" << escapeString(ni) << "\");\n";
+                    }
+                } else if (alias != "math" && alias != "hisab") {
                     out << indent() << "auto &" << alias << " = math;\n";
+                }
+            } else if (imp->path == "random" || imp->path == "tukka") {
+                if (!imp->namedImports.empty()) {
+                    for (const auto &ni : imp->namedImports) {
+                        std::string targetSym = (ni == "random" || isCollidingGlobalSymbol(ni)) ? ("_imp_" + sanitizeIdentifier(ni)) : sanitizeIdentifier(ni);
+                        if (ni == "random" || isCollidingGlobalSymbol(ni)) renamedImports[ni] = targetSym;
+                        out << indent() << "MemeValue " << targetSym << " = random_export(\"" << escapeString(ni) << "\");\n";
+                    }
+                } else if (alias != "random" && alias != "tukka" && alias != "m_random") {
+                    out << indent() << "auto &" << alias << " = m_random;\n";
                 }
             } else if (imp->path == "sys" || imp->path == "systumm" || imp->path == "os") {
                 if (alias != "sys" && alias != "systumm" && alias != "os") {
@@ -2070,6 +2154,7 @@ public:
             for (const auto &arg : c->args) if (hasTryPropagate(arg.get())) return true;
         }
         if (auto *a = dynamic_cast<const AssignExpr *>(e)) return hasTryPropagate(a->value.get());
+        if (auto *ca = dynamic_cast<const CompoundAssignExpr *>(e)) return hasTryPropagate(ca->target.get()) || hasTryPropagate(ca->value.get());
         if (auto *t = dynamic_cast<const TernaryExpr *>(e)) {
             return hasTryPropagate(t->condition.get()) || hasTryPropagate(t->thenBranch.get()) || hasTryPropagate(t->elseBranch.get());
         }
@@ -2133,6 +2218,7 @@ public:
         if (auto *ix = dynamic_cast<const IndexExpr *>(e)) {
             return isLValue(ix->target.get());
         }
+        if (dynamic_cast<const DerefExpr *>(e)) return true;
         return false;
     }
 
@@ -2162,6 +2248,12 @@ public:
         if (auto *a = dynamic_cast<const AssignExpr *>(expr)) {
             if (a->name == varName) return true;
             return isAssignedInExpr(a->value.get(), varName);
+        }
+        if (auto *ca = dynamic_cast<const CompoundAssignExpr *>(expr)) {
+            if (auto *id = dynamic_cast<const IdentifierExpr *>(ca->target.get())) {
+                if (id->name == varName) return true;
+            }
+            return isAssignedInExpr(ca->target.get(), varName) || isAssignedInExpr(ca->value.get(), varName);
         }
         if (auto *u = dynamic_cast<const UnaryExpr *>(expr)) return isAssignedInExpr(u->operand.get(), varName);
         if (auto *b = dynamic_cast<const BinaryExpr *>(expr)) return isAssignedInExpr(b->left.get(), varName) || isAssignedInExpr(b->right.get(), varName);
@@ -2400,9 +2492,12 @@ public:
                 globalDecls << "    " << methodRetType << " " << sanitizeIdentifier(m->name) << "(";
                 for (size_t i = 0; i < m->paramList.size(); ++i) {
                     if (i > 0) globalDecls << ", ";
-                    std::string pType = "const MemeValue &";
+                    std::string pType = isAssignedIn(m->body.get(), m->paramList[i].name) ? "MemeValue" : "const MemeValue &";
                     if (m->paramList[i].typeAnnotation) {
                         pType = toCppType(m->paramList[i].typeAnnotation, c->typeParams, /*isParam=*/true);
+                        if (isAssignedIn(m->body.get(), m->paramList[i].name) && pType.rfind("const ", 0) == 0 && pType.back() == '&') {
+                            pType = pType.substr(6, pType.size() - 7);
+                        }
                     }
                     globalDecls << pType << " " << sanitizeIdentifier(m->paramList[i].name);
                 }
@@ -2442,10 +2537,16 @@ public:
         currentClassFieldTypes.clear();
     }
 
-    std::string getParamTypeString(const FuncParam &param, const std::vector<std::string> &typeParams) {
+    std::string getParamTypeString(const FuncParam &param, const std::vector<std::string> &typeParams, const Stmt *body = nullptr) {
         if (param.typeAnnotation) {
             std::string t = toCppType(param.typeAnnotation, typeParams, /*isParam=*/true);
+            if (body && isAssignedIn(body, param.name) && t.rfind("const ", 0) == 0 && t.back() == '&') {
+                return t.substr(6, t.size() - 7) + " ";
+            }
             return t + " ";
+        }
+        if (body && isAssignedIn(body, param.name)) {
+            return "MemeValue ";
         }
         return "const MemeValue &";
     }
@@ -2470,12 +2571,12 @@ public:
                     paramDecl += " = MemeValue()";
                 }
             } else {
-                std::string tStr = getParamTypeString(p, f->typeParams);
+                std::string tStr = getParamTypeString(p, f->typeParams, f->body.get());
                 paramDecl += tStr + sanitizeIdentifier(p.name);
                 if (includeDefaults && (p.defaultValue || (p.isVariadic && !p.typeAnnotation)) && canHaveTrailingDefault(f->paramList, i)) {
-                    if (p.defaultValue && tStr == "const MemeValue &") {
+                    if (p.defaultValue && (tStr == "const MemeValue &" || tStr == "MemeValue ")) {
                         paramDecl += " = MemeValue(" + const_cast<CodeGenerator *>(this)->generateExpr(p.defaultValue.get()) + ")";
-                    } else if (!p.defaultValue && tStr == "const MemeValue &") {
+                    } else if (!p.defaultValue && (tStr == "const MemeValue &" || tStr == "MemeValue ")) {
                         paramDecl += " = MemeValue()";
                     }
                 }
@@ -2565,7 +2666,7 @@ public:
                 if (p.isMapDestructure) {
                     callArgs += "(" + std::to_string(i) + " < _args.size() ? _args[" + std::to_string(i) + "] : make_map({}))";
                 } else {
-                    std::string pt = getParamTypeString(p, f->typeParams);
+                    std::string pt = getParamTypeString(p, f->typeParams, f->body.get());
                     std::string defExpr = p.defaultValue ? ("MemeValue(" + generateExpr(p.defaultValue.get()) + ")") : "MemeValue()";
                     std::string argVal = "(" + std::to_string(i) + " < _args.size() ? _args[" + std::to_string(i) + "] : " + defExpr + ")";
                     if (pt == "const MemeValue &" || pt == "MemeValue ") {
@@ -2705,11 +2806,16 @@ public:
             if (!reqAlias.empty() && pit != processedModulePrimaryAlias.end() && reqAlias != pit->second &&
                 emittedPass0NamedImports.insert("_mod_" + reqAlias).second) {
                 if (programUsesUi) {
+                    uiFileModuleAliases.insert(reqAlias);
                     knownModuleAliases.erase(reqAlias);
-                    globalDecls << "inline MemeValue " << reqAlias << " = " << pit->second << ";\n";
+                    globalDecls << "inline MemeValue &" << reqAlias << " = " << pit->second << ";\n";
                 } else {
                     globalDecls << "inline auto &" << reqAlias << " = " << pit->second << ";\n";
                 }
+            }
+            if (programUsesUi && !reqAlias.empty()) {
+                uiFileModuleAliases.insert(reqAlias);
+                knownModuleAliases.erase(reqAlias);
             }
             return;
         }
@@ -2729,14 +2835,12 @@ public:
 
             scanDeclarations(modStmts);
 
-            // Hoist module top-level vars if UI is active so nested functions can read module constants
-            if (programUsesUi) {
-                for (const auto &stmt : modStmts) {
-                    if (auto *v = dynamic_cast<const VarDeclStmt *>(stmt.get())) {
-                        std::string vn = sanitizeIdentifier(v->name);
-                        if (!v->name.empty() && topLevelVars.insert(v->name).second) {
-                            globalDecls << "inline MemeValue " << vn << ";\n";
-                        }
+            // Hoist module top-level vars so nested functions and module exports can access them cleanly
+            for (const auto &stmt : modStmts) {
+                if (auto *v = dynamic_cast<const VarDeclStmt *>(stmt.get())) {
+                    std::string vn = sanitizeIdentifier(v->name);
+                    if (!v->name.empty() && topLevelVars.insert(v->name).second) {
+                        globalDecls << "inline MemeValue " << vn << ";\n";
                     }
                 }
             }
@@ -2792,12 +2896,16 @@ public:
             if (!modAlias.empty() && emittedPass0NamedImports.insert("_mod_" + modAlias).second) {
                 processedModulePrimaryAlias[canStr] = modAlias;
                 std::vector<std::string> exportedFns;
+                std::vector<std::pair<std::string, std::string>> exportedVars;
                 for (const auto &stmt : modStmts) {
                     if (auto *f = dynamic_cast<const FuncDeclStmt *>(stmt.get())) {
                         if (f->typeParams.empty()) exportedFns.push_back(sanitizeIdentifier(f->name));
+                    } else if (auto *v = dynamic_cast<const VarDeclStmt *>(stmt.get())) {
+                        if (!v->name.empty()) exportedVars.push_back({v->name, sanitizeIdentifier(v->name)});
                     }
                 }
                 if (programUsesUi) {
+                    uiFileModuleAliases.insert(modAlias);
                     knownModuleAliases.erase(modAlias);
                     globalDecls << "inline MemeValue " << modAlias << " = make_map({";
                     for (size_t ei = 0; ei < exportedFns.size(); ++ei) {
@@ -2805,8 +2913,14 @@ public:
                         globalDecls << "{\"" << exportedFns[ei] << "\", " << exportedFns[ei] << "_fn}";
                     }
                     globalDecls << "});\n\n";
+                    for (const auto &ev : exportedVars) {
+                        mainBody << "    " << modAlias << "[\"" << escapeString(ev.first) << "\"] = " << ev.second << ";\n";
+                    }
                 } else {
                     globalDecls << "struct _MemeMod_" << modAlias << " {\n";
+                    for (const auto &ev : exportedVars) {
+                        globalDecls << "    MemeValue &" << ev.second << " = ::" << ev.second << ";\n";
+                    }
                     for (const auto &fnName : exportedFns) {
                         globalDecls << "    template<typename... Args>\n";
                         globalDecls << "    decltype(auto) " << fnName << "(Args&&... args) const {\n";
@@ -2837,9 +2951,29 @@ public:
             }
             return true;
         }
-        if (imp->path == "math") {
-            if (alias != "math" && emittedPass0NamedImports.insert("_mod_" + alias).second) {
+        if (imp->path == "math" || imp->path == "hisab") {
+            if (!imp->namedImports.empty()) {
+                for (const auto &ni : imp->namedImports) {
+                    std::string targetSym = "_imp_math_" + sanitizeIdentifier(ni);
+                    renamedImports[ni] = targetSym;
+                    if (!emittedPass0NamedImports.insert(targetSym).second) continue;
+                    globalDecls << "inline MemeValue " << targetSym << " = math_export(\"" << escapeString(ni) << "\");\n";
+                }
+            } else if (alias != "math" && alias != "hisab" && emittedPass0NamedImports.insert("_mod_" + alias).second) {
                 globalDecls << "inline MathModule &" << alias << " = math;\n";
+            }
+            return true;
+        }
+        if (imp->path == "random" || imp->path == "tukka") {
+            if (!imp->namedImports.empty()) {
+                for (const auto &ni : imp->namedImports) {
+                    std::string targetSym = (ni == "random" || isCollidingGlobalSymbol(ni)) ? ("_imp_" + sanitizeIdentifier(ni)) : sanitizeIdentifier(ni);
+                    if (ni == "random" || isCollidingGlobalSymbol(ni)) renamedImports[ni] = targetSym;
+                    if (!emittedPass0NamedImports.insert(targetSym).second) continue;
+                    globalDecls << "inline MemeValue " << targetSym << " = random_export(\"" << escapeString(ni) << "\");\n";
+                }
+            } else if (alias != "random" && alias != "tukka" && alias != "m_random" && emittedPass0NamedImports.insert("_mod_" + alias).second) {
+                globalDecls << "inline RandomModule &" << alias << " = m_random;\n";
             }
             return true;
         }
@@ -3044,8 +3178,12 @@ public:
                 }
             }
         }
+        if (programUsesUi) {
+            for (const auto &ma : uiFileModuleAliases) knownModuleAliases.erase(ma);
+        }
 
-        // Pass 0C: Hoist top-level variables for UI modules & components
+        // Pass 0C: Hoist top-level variables for UI modules & components,
+        // or top-level variables referenced by top-level functions/classes
         if (programUsesUi) {
             auto hoistVar = [&](const std::string &rawName) {
                 std::string vn = sanitizeIdentifier(rawName);
@@ -3063,6 +3201,204 @@ public:
                 } else if (auto *es = dynamic_cast<const ExprStmt *>(stmt.get())) {
                     if (auto *da = dynamic_cast<const DestructureAssignExpr *>(es->expression.get())) {
                         for (const auto &it : da->items) hoistVar(it.name);
+                    }
+                }
+            }
+        } else {
+            std::unordered_set<std::string> usedInFuncs;
+            auto collectIds = [&](auto &selfExpr, auto &selfStmt, const Expr *expr, std::unordered_set<std::string> &locals) -> void {
+                if (!expr) return;
+                if (auto *id = dynamic_cast<const IdentifierExpr *>(expr)) {
+                    if (!locals.count(id->name)) usedInFuncs.insert(id->name);
+                    return;
+                }
+                if (auto *a = dynamic_cast<const AssignExpr *>(expr)) {
+                    if (!locals.count(a->name)) usedInFuncs.insert(a->name);
+                    selfExpr(selfExpr, selfStmt, a->value.get(), locals);
+                    return;
+                }
+                if (auto *ca = dynamic_cast<const CompoundAssignExpr *>(expr)) {
+                    selfExpr(selfExpr, selfStmt, ca->target.get(), locals);
+                    selfExpr(selfExpr, selfStmt, ca->value.get(), locals);
+                    return;
+                }
+                if (auto *u = dynamic_cast<const UnaryExpr *>(expr)) { selfExpr(selfExpr, selfStmt, u->operand.get(), locals); return; }
+                if (auto *b = dynamic_cast<const BinaryExpr *>(expr)) {
+                    selfExpr(selfExpr, selfStmt, b->left.get(), locals);
+                    selfExpr(selfExpr, selfStmt, b->right.get(), locals);
+                    return;
+                }
+                if (auto *t = dynamic_cast<const TernaryExpr *>(expr)) {
+                    selfExpr(selfExpr, selfStmt, t->condition.get(), locals);
+                    selfExpr(selfExpr, selfStmt, t->thenBranch.get(), locals);
+                    selfExpr(selfExpr, selfStmt, t->elseBranch.get(), locals);
+                    return;
+                }
+                if (auto *c = dynamic_cast<const CallExpr *>(expr)) {
+                    selfExpr(selfExpr, selfStmt, c->callee.get(), locals);
+                    for (const auto &arg : c->args) selfExpr(selfExpr, selfStmt, arg.get(), locals);
+                    return;
+                }
+                if (auto *g = dynamic_cast<const GetExpr *>(expr)) { selfExpr(selfExpr, selfStmt, g->object.get(), locals); return; }
+                if (auto *s = dynamic_cast<const SetExpr *>(expr)) {
+                    selfExpr(selfExpr, selfStmt, s->object.get(), locals);
+                    selfExpr(selfExpr, selfStmt, s->value.get(), locals);
+                    return;
+                }
+                if (auto *ix = dynamic_cast<const IndexExpr *>(expr)) {
+                    selfExpr(selfExpr, selfStmt, ix->target.get(), locals);
+                    selfExpr(selfExpr, selfStmt, ix->index.get(), locals);
+                    return;
+                }
+                if (auto *ia = dynamic_cast<const IndexAssignExpr *>(expr)) {
+                    selfExpr(selfExpr, selfStmt, ia->target.get(), locals);
+                    selfExpr(selfExpr, selfStmt, ia->index.get(), locals);
+                    selfExpr(selfExpr, selfStmt, ia->value.get(), locals);
+                    return;
+                }
+                if (auto *ao = dynamic_cast<const AddressOfExpr *>(expr)) { selfExpr(selfExpr, selfStmt, ao->operand.get(), locals); return; }
+                if (auto *dr = dynamic_cast<const DerefExpr *>(expr)) { selfExpr(selfExpr, selfStmt, dr->operand.get(), locals); return; }
+                if (auto *da = dynamic_cast<const DerefAssignExpr *>(expr)) {
+                    selfExpr(selfExpr, selfStmt, da->pointer.get(), locals);
+                    selfExpr(selfExpr, selfStmt, da->value.get(), locals);
+                    return;
+                }
+                if (auto *arr = dynamic_cast<const ArrayLiteralExpr *>(expr)) {
+                    for (const auto &el : arr->elements) selfExpr(selfExpr, selfStmt, el.get(), locals);
+                    return;
+                }
+                if (auto *mp = dynamic_cast<const MapLiteralExpr *>(expr)) {
+                    for (const auto &kv : mp->entries) {
+                        selfExpr(selfExpr, selfStmt, kv.first.get(), locals);
+                        selfExpr(selfExpr, selfStmt, kv.second.get(), locals);
+                    }
+                    return;
+                }
+                if (auto *tp = dynamic_cast<const TupleExpr *>(expr)) {
+                    for (const auto &el : tp->elements) selfExpr(selfExpr, selfStmt, el.get(), locals);
+                    return;
+                }
+                if (auto *sl = dynamic_cast<const SetLiteralExpr *>(expr)) {
+                    for (const auto &el : sl->elements) selfExpr(selfExpr, selfStmt, el.get(), locals);
+                    return;
+                }
+                if (auto *fs = dynamic_cast<const FStringExpr *>(expr)) {
+                    for (const auto &p : fs->parts) selfExpr(selfExpr, selfStmt, p.get(), locals);
+                    return;
+                }
+                if (auto *sp = dynamic_cast<const SpreadExpr *>(expr)) { selfExpr(selfExpr, selfStmt, sp->expr.get(), locals); return; }
+                if (auto *aw = dynamic_cast<const AwaitExpr *>(expr)) { selfExpr(selfExpr, selfStmt, aw->expression.get(), locals); return; }
+                if (auto *lm = dynamic_cast<const LambdaExpr *>(expr)) {
+                    if (lm->declaration) {
+                        auto subLocals = locals;
+                        for (const auto &pr : lm->declaration->params) subLocals.insert(pr);
+                        selfStmt(selfExpr, selfStmt, lm->declaration->body.get(), subLocals);
+                    }
+                    return;
+                }
+            };
+            auto collectStmt = [&](auto &selfExpr, auto &selfStmt, const Stmt *st, std::unordered_set<std::string> &locals) -> void {
+                if (!st) return;
+                if (auto *b = dynamic_cast<const BlockStmt *>(st)) {
+                    for (const auto &s : b->statements) selfStmt(selfExpr, selfStmt, s.get(), locals);
+                    return;
+                }
+                if (auto *v = dynamic_cast<const VarDeclStmt *>(st)) {
+                    if (v->initializer) selfExpr(selfExpr, selfStmt, v->initializer.get(), locals);
+                    locals.insert(v->name);
+                    return;
+                }
+                if (auto *es = dynamic_cast<const ExprStmt *>(st)) { selfExpr(selfExpr, selfStmt, es->expression.get(), locals); return; }
+                if (auto *ps = dynamic_cast<const PrintStmt *>(st)) {
+                    for (const auto &a : ps->args) selfExpr(selfExpr, selfStmt, a.get(), locals);
+                    return;
+                }
+                if (auto *is = dynamic_cast<const IfStmt *>(st)) {
+                    selfExpr(selfExpr, selfStmt, is->condition.get(), locals);
+                    selfStmt(selfExpr, selfStmt, is->thenBranch.get(), locals);
+                    if (is->elseBranch) selfStmt(selfExpr, selfStmt, is->elseBranch.get(), locals);
+                    return;
+                }
+                if (auto *ws = dynamic_cast<const WhileStmt *>(st)) {
+                    selfExpr(selfExpr, selfStmt, ws->condition.get(), locals);
+                    selfStmt(selfExpr, selfStmt, ws->body.get(), locals);
+                    return;
+                }
+                if (auto *gs = dynamic_cast<const GhoomStmt *>(st)) {
+                    auto subLocals = locals;
+                    subLocals.insert(gs->varName);
+                    selfExpr(selfExpr, selfStmt, gs->start.get(), locals);
+                    selfExpr(selfExpr, selfStmt, gs->end.get(), locals);
+                    if (gs->step) selfExpr(selfExpr, selfStmt, gs->step.get(), locals);
+                    selfStmt(selfExpr, selfStmt, gs->body.get(), subLocals);
+                    return;
+                }
+                if (auto *gms = dynamic_cast<const GhumaMeinStmt *>(st)) {
+                    auto subLocals = locals;
+                    subLocals.insert(gms->varName);
+                    selfExpr(selfExpr, selfStmt, gms->collection.get(), locals);
+                    selfStmt(selfExpr, selfStmt, gms->body.get(), subLocals);
+                    return;
+                }
+                if (auto *rs = dynamic_cast<const ReturnStmt *>(st)) {
+                    if (rs->value) selfExpr(selfExpr, selfStmt, rs->value.get(), locals);
+                    return;
+                }
+                if (auto *th = dynamic_cast<const ThrowStmt *>(st)) {
+                    if (th->expression) selfExpr(selfExpr, selfStmt, th->expression.get(), locals);
+                    return;
+                }
+                if (auto *tc = dynamic_cast<const TryCatchStmt *>(st)) {
+                    selfStmt(selfExpr, selfStmt, tc->tryBlock.get(), locals);
+                    if (tc->catchBlock) {
+                        auto subLocals = locals;
+                        if (!tc->catchVar.empty()) subLocals.insert(tc->catchVar);
+                        selfStmt(selfExpr, selfStmt, tc->catchBlock.get(), subLocals);
+                    }
+                    if (tc->finallyBlock) selfStmt(selfExpr, selfStmt, tc->finallyBlock.get(), locals);
+                    return;
+                }
+                if (auto *fn = dynamic_cast<const FuncDeclStmt *>(st)) {
+                    auto subLocals = locals;
+                    for (const auto &pr : fn->params) subLocals.insert(pr);
+                    selfStmt(selfExpr, selfStmt, fn->body.get(), subLocals);
+                    return;
+                }
+            };
+            for (const auto &stmt : program) {
+                if (auto *f = dynamic_cast<const FuncDeclStmt *>(stmt.get())) {
+                    std::unordered_set<std::string> locals;
+                    for (const auto &pr : f->params) locals.insert(pr);
+                    collectStmt(collectIds, collectStmt, f->body.get(), locals);
+                } else if (auto *c = dynamic_cast<const ClassDeclStmt *>(stmt.get())) {
+                    for (const auto &m : c->methods) {
+                        if (!m) continue;
+                        std::unordered_set<std::string> locals;
+                        for (const auto &pr : m->params) locals.insert(pr);
+                        collectStmt(collectIds, collectStmt, m->body.get(), locals);
+                    }
+                }
+            }
+            for (const auto &stmt : program) {
+                if (auto *v = dynamic_cast<const VarDeclStmt *>(stmt.get())) {
+                    if (!v->name.empty() && usedInFuncs.count(v->name) && !knownClasses.count(v->name) && !knownFunctions.count(v->name)) {
+                        bool isClassInit = false;
+                        if (v->initializer) {
+                            if (auto *call = dynamic_cast<const CallExpr *>(v->initializer.get())) {
+                                if (auto *cid = dynamic_cast<const IdentifierExpr *>(call->callee.get())) {
+                                    if (knownClasses.count(cid->name)) isClassInit = true;
+                                }
+                            }
+                        }
+                        if (!isClassInit && topLevelVars.insert(v->name).second) {
+                            std::string vn = sanitizeIdentifier(v->name);
+                            std::string declType = "MemeValue";
+                            if (v->typeAnnotation) {
+                                std::string cppT = toCppType(v->typeAnnotation);
+                                if (cppT != "MemeValue") declType = cppT;
+                            }
+                            globalDecls << "inline " << declType << " " << vn << "{};\n";
+                        }
                     }
                 }
             }
@@ -3207,7 +3543,7 @@ CompileResult NativeCompiler::compile(const std::vector<std::unique_ptr<Stmt>> &
                 if (options.debug) {
                     c += "-g -O0 ";
                 } else if (options.optimize) {
-                    c += "-O3 -DNDEBUG -DMEME_NO_DEPTH_GUARD ";
+                    c += "-O3 ";
                 } else {
                     c += "-O0 ";
                 }
@@ -3237,7 +3573,7 @@ CompileResult NativeCompiler::compile(const std::vector<std::unique_ptr<Stmt>> &
             if (usesUi) {
 #if defined(__APPLE__)
                 if (options.target == "host" || options.target == "mac") {
-                    c += "-framework Cocoa -framework CoreGraphics -framework Metal -framework QuartzCore ";
+                    c += "-framework Cocoa -framework CoreGraphics -framework Metal -framework QuartzCore -framework AudioToolbox -framework GameController ";
                 }
 #endif
             }

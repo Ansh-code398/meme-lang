@@ -80,6 +80,11 @@ enum class TokenType
     DIVIDE,
     MOD,
     ASSIGN,
+    PLUS_ASSIGN,
+    MINUS_ASSIGN,
+    MUL_ASSIGN,
+    DIV_ASSIGN,
+    MOD_ASSIGN,
     EQUAL,
     NOT_EQUAL,
     LESS_THAN,
@@ -87,6 +92,17 @@ enum class TokenType
     LESS_THAN_EQUAL,
     GREATER_THAN_EQUAL,
     NOT,
+    BIT_AND,
+    BIT_OR,
+    BIT_XOR,
+    BIT_NOT,
+    SHL,
+    SHR,
+    BIT_AND_ASSIGN,
+    BIT_OR_ASSIGN,
+    BIT_XOR_ASSIGN,
+    SHL_ASSIGN,
+    SHR_ASSIGN,
     ARROW,
     THIN_ARROW,
 
@@ -903,10 +919,112 @@ public:
             }
 
             // --------------------------------
-            // Double Character Operators
+            // Triple & Double Character Operators
             // --------------------------------
 
-            if (currentChar == '=' && peekNext() == '=')
+            if (currentChar == '<' && peekNext() == '<' && position + 2 < source.length() && source[position + 2] == '=')
+            {
+                advance();
+                advance();
+                advance();
+
+                tokens.push_back({TokenType::SHL_ASSIGN, "<<=", tokenLine, tokenColumn});
+
+                continue;
+            }
+
+            else if (currentChar == '>' && peekNext() == '>' && position + 2 < source.length() && source[position + 2] == '=')
+            {
+                advance();
+                advance();
+                advance();
+
+                tokens.push_back({TokenType::SHR_ASSIGN, ">>=", tokenLine, tokenColumn});
+
+                continue;
+            }
+
+            else if (currentChar == '<' && peekNext() == '<')
+            {
+                advance();
+                advance();
+
+                tokens.push_back({TokenType::SHL, "<<", tokenLine, tokenColumn});
+
+                continue;
+            }
+
+            else if (currentChar == '>' && peekNext() == '>')
+            {
+                advance();
+                advance();
+
+                tokens.push_back({TokenType::SHR, ">>", tokenLine, tokenColumn});
+
+                continue;
+            }
+
+            else if (currentChar == '+' && peekNext() == '=')
+            {
+                advance();
+                advance();
+
+                tokens.push_back({TokenType::PLUS_ASSIGN, "+=", tokenLine, tokenColumn});
+
+                continue;
+            }
+
+            else if (currentChar == '-' && peekNext() == '=')
+            {
+                advance();
+                advance();
+
+                tokens.push_back({TokenType::MINUS_ASSIGN, "-=", tokenLine, tokenColumn});
+
+                continue;
+            }
+
+            else if (currentChar == '*' && peekNext() == '=')
+            {
+                advance();
+                advance();
+
+                tokens.push_back({TokenType::MUL_ASSIGN, "*=", tokenLine, tokenColumn});
+
+                continue;
+            }
+
+            else if (currentChar == '/' && peekNext() == '=')
+            {
+                advance();
+                advance();
+
+                tokens.push_back({TokenType::DIV_ASSIGN, "/=", tokenLine, tokenColumn});
+
+                continue;
+            }
+
+            else if (currentChar == '%' && peekNext() == '=')
+            {
+                advance();
+                advance();
+
+                tokens.push_back({TokenType::MOD_ASSIGN, "%=", tokenLine, tokenColumn});
+
+                continue;
+            }
+
+            else if (currentChar == '^' && peekNext() == '=')
+            {
+                advance();
+                advance();
+
+                tokens.push_back({TokenType::BIT_XOR_ASSIGN, "^=", tokenLine, tokenColumn});
+
+                continue;
+            }
+
+            else if (currentChar == '=' && peekNext() == '=')
             {
                 advance();
                 advance();
@@ -1089,6 +1207,12 @@ public:
                     advance(); // 2nd &
                     tokens.push_back({TokenType::AUR, "&&", tokenLine, tokenColumn});
                 }
+                else if (peekNext() == '=')
+                {
+                    advance(); // &
+                    advance(); // =
+                    tokens.push_back({TokenType::BIT_AND_ASSIGN, "&=", tokenLine, tokenColumn});
+                }
                 else
                 {
                     advance();
@@ -1103,11 +1227,27 @@ public:
                     advance(); // 2nd |
                     tokens.push_back({TokenType::YA, "||", tokenLine, tokenColumn});
                 }
+                else if (peekNext() == '=')
+                {
+                    advance(); // |
+                    advance(); // =
+                    tokens.push_back({TokenType::BIT_OR_ASSIGN, "|=", tokenLine, tokenColumn});
+                }
                 else
                 {
                     advance();
-                    tokens.push_back({TokenType::ERROR, "Akela '|' kya kar raha hai? '||' (ya) likhna chahte ho kya?", tokenLine, tokenColumn});
+                    tokens.push_back({TokenType::BIT_OR, "|", tokenLine, tokenColumn});
                 }
+                break;
+
+            case '^':
+                advance();
+                tokens.push_back({TokenType::BIT_XOR, "^", tokenLine, tokenColumn});
+                break;
+
+            case '~':
+                advance();
+                tokens.push_back({TokenType::BIT_NOT, "~", tokenLine, tokenColumn});
                 break;
 
             case ':':
@@ -1247,6 +1387,16 @@ public:
 
         case TokenType::ASSIGN:
             return "ASSIGN";
+        case TokenType::PLUS_ASSIGN:
+            return "PLUS_ASSIGN";
+        case TokenType::MINUS_ASSIGN:
+            return "MINUS_ASSIGN";
+        case TokenType::MUL_ASSIGN:
+            return "MUL_ASSIGN";
+        case TokenType::DIV_ASSIGN:
+            return "DIV_ASSIGN";
+        case TokenType::MOD_ASSIGN:
+            return "MOD_ASSIGN";
         case TokenType::EQUAL:
             return "EQUAL";
         case TokenType::NOT_EQUAL:
@@ -1261,6 +1411,28 @@ public:
             return "GREATER_THAN_EQUAL";
         case TokenType::NOT:
             return "NOT";
+        case TokenType::BIT_AND:
+            return "BIT_AND";
+        case TokenType::BIT_OR:
+            return "BIT_OR";
+        case TokenType::BIT_XOR:
+            return "BIT_XOR";
+        case TokenType::BIT_NOT:
+            return "BIT_NOT";
+        case TokenType::SHL:
+            return "SHL";
+        case TokenType::SHR:
+            return "SHR";
+        case TokenType::BIT_AND_ASSIGN:
+            return "BIT_AND_ASSIGN";
+        case TokenType::BIT_OR_ASSIGN:
+            return "BIT_OR_ASSIGN";
+        case TokenType::BIT_XOR_ASSIGN:
+            return "BIT_XOR_ASSIGN";
+        case TokenType::SHL_ASSIGN:
+            return "SHL_ASSIGN";
+        case TokenType::SHR_ASSIGN:
+            return "SHR_ASSIGN";
         case TokenType::ARROW:
             return "ARROW";
         case TokenType::THIN_ARROW:

@@ -1,0 +1,17 @@
+{
+  "name": "memecraft",
+  "displayName": "MEMEcraft",
+  "bundleId": "dev.memelang.memecraft",
+  "version": "1.0.0",
+  "description": "MEMEcraft — Procedural 3D Voxel Sandbox & Survival World in 100% Pure MEMElang",
+  "themeColor": "#1e3a5f",
+  "bgColor": "#0f172a",
+  "scheme": "memecraft",
+  "entry": "src/main.meme",
+  "output": "dist",
+  "webRenderer": "canvas",
+  "permissions": {
+    "strict": false,
+    "common": ["storage", "sensors"]
+  }
+}

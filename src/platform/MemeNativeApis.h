@@ -181,6 +181,9 @@ struct HostHooks {
     std::function<bool(const std::string &text, double rate)> speak;
     std::function<bool()> stopSpeaking;
     std::function<bool(const std::string &pathOrId)> playSound;
+    std::function<int(const std::vector<uint8_t> &pcm16, int sampleRate)> createPcm;
+    std::function<bool(int soundId, double volume, double pitch)> playPcm;
+    std::function<bool()> syncStorage;
 
     std::function<bool(const std::string &title)> setWindowTitle;
     std::function<bool(int w, int h)> setWindowSize;
@@ -213,6 +216,14 @@ struct RuntimeState {
     int iconWidth = 0;
     int iconHeight = 0;
     std::vector<uint8_t> iconRgba;
+
+    struct PcmBuffer {
+        int id = 0;
+        int sampleRate = 22050;
+        std::vector<int16_t> samples;
+    };
+    std::unordered_map<int, PcmBuffer> pcmBuffers;
+    int nextPcmId = 1;
 };
 
 inline HostHooks &hooks() {
@@ -781,8 +792,17 @@ inline void js_fullscreen(int on) {
         (function(enable) {
             try {
                 if (typeof document === "undefined") return;
-                if (enable && document.documentElement.requestFullscreen) document.documentElement.requestFullscreen();
-                else if (!enable && document.exitFullscreen && document.fullscreenElement) document.exitFullscreen();
+                if (typeof window !== "undefined" && window.__memeF11HandledAt &&
+                    (performance.now() - window.__memeF11HandledAt) < 180) {
+                    return;
+                }
+                if (enable && !document.fullscreenElement && document.documentElement.requestFullscreen) {
+                    var p = document.documentElement.requestFullscreen();
+                    if (p && typeof p.catch === "function") p.catch(function(){});
+                } else if (!enable && document.exitFullscreen && document.fullscreenElement) {
+                    var p2 = document.exitFullscreen();
+                    if (p2 && typeof p2.catch === "function") p2.catch(function(){});
+                }
             } catch (e) {}
         })($0);
     }, on);
@@ -1085,6 +1105,108 @@ inline void js_perm_request_async(int reqId, const char *capPtr) {
         })($0, $1);
     }, reqId, capPtr ? capPtr : "");
 }
+
+inline void ensureIdbfsMounted() {
+    static bool s_mounted = false;
+    if (s_mounted) return;
+    s_mounted = true;
+    EM_ASM({
+        try {
+            if (typeof FS !== "undefined") {
+                try { FS.mkdir("/saves"); } catch (e) {}
+                try { FS.mkdir("/memefs"); } catch (e) {}
+                var ensureDirs = function() {
+                    try { FS.mkdir("/saves/data"); } catch (e2) {}
+                    try { FS.mkdir("/saves/cache"); } catch (e2) {}
+                    try { FS.mkdir("/saves/docs"); } catch (e2) {}
+                };
+                var flushNext = function() {
+                    window.__memeIdbfsBusy = false;
+                    if (window.__memeIdbfsPending) {
+                        window.__memeIdbfsPending = false;
+                        window.__memeIdbfsBusy = true;
+                        FS.syncfs(false, function() { window.__memeIdbfsBusy = false; });
+                    }
+                };
+                window.__memeIdbfsFlush = flushNext;
+                if (typeof IDBFS !== "undefined") {
+                    var ap = FS.analyzePath ? FS.analyzePath("/saves") : null;
+                    var alreadyMounted = !!(ap && ap.exists && ap.object && ((ap.object.mount && ap.object.mount.mountpoint === "/saves") || ap.object.mounted));
+                    if (alreadyMounted) {
+                        ensureDirs();
+                    } else {
+                        try {
+                            FS.mount(IDBFS, {}, "/saves");
+                            window.__memeIdbfsBusy = true;
+                            FS.syncfs(true, function(err) {
+                                ensureDirs();
+                                flushNext();
+                            });
+                        } catch (e) { window.__memeIdbfsBusy = false; ensureDirs(); }
+                    }
+                } else {
+                    ensureDirs();
+                }
+            }
+        } catch (e) {}
+    });
+}
+
+inline void js_sync_storage() {
+    ensureIdbfsMounted();
+    EM_ASM({
+        try {
+            if (typeof FS !== "undefined" && typeof IDBFS !== "undefined") {
+                if (window.__memeIdbfsBusy) {
+                    window.__memeIdbfsPending = true;
+                } else {
+                    window.__memeIdbfsBusy = true;
+                    FS.syncfs(false, function(err) {
+                        if (window.__memeIdbfsFlush) window.__memeIdbfsFlush();
+                        else window.__memeIdbfsBusy = false;
+                    });
+                }
+            }
+        } catch (e) {}
+    });
+}
+
+inline void js_play_pcm_s16(const int16_t *samples, int count, int sampleRate, double volume, double pitch) {
+    if (!samples || count <= 0 || sampleRate <= 0) return;
+    EM_ASM({
+        try {
+            if (typeof window === "undefined") return;
+            var ctx = (typeof window.__memeUnlockAudio === "function") ? window.__memeUnlockAudio() : null;
+            if (!ctx) {
+                var Ctx = window.AudioContext || window.webkitAudioContext;
+                if (!Ctx) return;
+                if (!window.__memeAudioCtx) window.__memeAudioCtx = new Ctx();
+                ctx = window.__memeAudioCtx;
+            }
+            if (ctx.state === "suspended" && ctx.resume) ctx.resume().catch(function(){});
+            var heap16 = (typeof Module !== "undefined" && Module.HEAP16)
+                ? Module.HEAP16
+                : (typeof HEAP16 !== "undefined" ? HEAP16 : null);
+            if (!heap16) return;
+            var ptr = $0 >> 1;
+            var n = $1;
+            var sr = $2;
+            var vol = $3;
+            var pch = $4;
+            var buf = ctx.createBuffer(1, n, Math.max(8000, Math.min(192000, sr)));
+            var ch = buf.getChannelData(0);
+            for (var i = 0; i < n; i++) ch[i] = heap16[ptr + i] / 32768.0;
+            var src = ctx.createBufferSource();
+            src.buffer = buf;
+            if (src.playbackRate) src.playbackRate.value = Math.max(0.1, Math.min(4.0, pch));
+            var gain = ctx.createGain();
+            gain.gain.value = Math.max(0.0, Math.min(2.0, vol * 1.25));
+            src.connect(gain);
+            gain.connect(ctx.destination);
+            src.start(0);
+        } catch (e) {}
+    }, samples, count, sampleRate, volume, pitch);
+}
 #endif
 
 } // namespace detail
@@ -1170,9 +1292,10 @@ inline PathsInfo getAppPaths() {
         appKey = state().appId;
     }
 #if defined(__EMSCRIPTEN__)
-    p.appData = "/memefs/data";
-    p.cache = "/memefs/cache";
-    p.documents = "/memefs/docs";
+    detail::ensureIdbfsMounted();
+    p.appData = "/saves/data";
+    p.cache = "/saves/cache";
+    p.documents = "/saves/docs";
     p.temp = "/tmp";
 #elif defined(_WIN32)
     const char *appd = std::getenv("APPDATA");
@@ -2127,6 +2250,69 @@ inline bool playSound(const std::string &pathOrId) {
     }
 #endif
     return beep(520.0, 120);
+}
+
+inline int createPcm(const std::vector<uint8_t> &pcm16Bytes, int sampleRate) {
+    if (pcm16Bytes.empty() || (pcm16Bytes.size() % 2 != 0) || sampleRate <= 0 || sampleRate > 192000) {
+        return -1;
+    }
+    RuntimeState::PcmBuffer buf;
+    buf.sampleRate = sampleRate;
+    size_t count = pcm16Bytes.size() / 2;
+    buf.samples.resize(count);
+    for (size_t i = 0; i < count; ++i) {
+        uint16_t u = static_cast<uint16_t>(pcm16Bytes[i * 2]) |
+                     (static_cast<uint16_t>(pcm16Bytes[i * 2 + 1]) << 8);
+        buf.samples[i] = static_cast<int16_t>(u);
+    }
+    int id = 0;
+    {
+        std::lock_guard<std::mutex> lock(state().mu);
+        id = state().nextPcmId++;
+        buf.id = id;
+        state().pcmBuffers[id] = std::move(buf);
+    }
+    if (hooks().createPcm && std::getenv("MEME_HEADLESS") == nullptr) {
+        hooks().createPcm(pcm16Bytes, sampleRate);
+    }
+    return id;
+}
+
+inline bool playPcm(int soundId, double volume = 1.0, double pitch = 1.0) {
+    if (soundId <= 0) return false;
+    RuntimeState::PcmBuffer copy;
+    {
+        std::lock_guard<std::mutex> lock(state().mu);
+        auto it = state().pcmBuffers.find(soundId);
+        if (it == state().pcmBuffers.end()) return false;
+        copy = it->second;
+    }
+    double vol = (std::isnan(volume)) ? 1.0 : std::clamp(volume, 0.0, 1.0);
+    double pch = (std::isnan(pitch) || pitch <= 0.0) ? 1.0 : std::clamp(pitch, 0.1, 4.0);
+    if (std::getenv("MEME_HEADLESS") != nullptr) {
+        return true;
+    }
+    if (hooks().playPcm) {
+        return hooks().playPcm(soundId, vol, pch);
+    }
+#if defined(__EMSCRIPTEN__)
+    detail::js_play_pcm_s16(copy.samples.data(), static_cast<int>(copy.samples.size()), copy.sampleRate, vol, pch);
+    return true;
+#else
+    (void)copy;
+    return true;
+#endif
+}
+
+inline bool syncStorage() {
+    if (hooks().syncStorage) return hooks().syncStorage();
+#if defined(__EMSCRIPTEN__)
+    detail::js_sync_storage();
+    return true;
+#else
+    std::fflush(nullptr);
+    return true;
+#endif
 }
 
 inline bool setWindowTitle(const std::string &title) {

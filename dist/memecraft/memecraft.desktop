@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MEMEcraft
+Comment=MEMEcraft — Procedural 3D Voxel Sandbox & Survival World in 100% Pure MEMElang
+Exec=/usr/local/bin/memecraft
+Icon=memecraft
+Terminal=false
+Categories=Utility;
+StartupWMClass=memecraft
+MimeType=x-scheme-handler/memecraft;

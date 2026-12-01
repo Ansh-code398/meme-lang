@@ -1,0 +1,229 @@
+// apps/memecraft/src/physics.meme
+// Swept AABB voxel physics for infinite worlds: gravity, jump, sprint, flight, buoyancy & chunk-edge safety
+
+import "math";
+import "./blocks.meme" as blocks;
+
+let HALF_W = 0.30;
+let EYE_H = 1.62;
+let PLAYER_H = 1.80;
+
+let WALK_SPEED = 4.3;
+let SPRINT_SPEED = 5.6;
+let CROUCH_SPEED = 2.0;
+let SWIM_SPEED = 2.8;
+let FLY_SPEED = 8.5;
+
+fn collidesBox(worldGetFn, x, y, z) {
+    let minX = math.floor(x - HALF_W);
+    let maxX = math.floor(x + HALF_W);
+    let minY = math.floor(y);
+    let maxY = math.floor(y + PLAYER_H - 0.01);
+    let minZ = math.floor(z - HALF_W);
+    let maxZ = math.floor(z + HALF_W);
+    for by in minY..(maxY + 1) {
+        for bz in minZ..(maxZ + 1) {
+            for bx in minX..(maxX + 1) {
+                let bid = worldGetFn(bx, by, bz);
+                if (blocks.isSolid(bid)) {
+                    if (bid == blocks.BLOCK_OAK_SLAB) {
+                        if (y < (by + 0.5 - 0.001)) {
+                            return sach;
+                        }
+                    } else {
+                        return sach;
+                    }
+                }
+            }
+        }
+    }
+    return jhooth;
+}
+
+fn isOnLadder(worldGetFn, x, y, z) {
+    let minX = math.floor(x - 0.25);
+    let maxX = math.floor(x + 0.25);
+    let minZ = math.floor(z - 0.25);
+    let maxZ = math.floor(z + 0.25);
+    let y0 = math.floor(y + 0.15);
+    let y1 = math.floor(y + 1.0);
+    for by in y0..(y1 + 1) {
+        for bz in minZ..(maxZ + 1) {
+            for bx in minX..(maxX + 1) {
+                if (blocks.isClimbable(worldGetFn(bx, by, bz))) {
+                    return sach;
+                }
+            }
+        }
+    }
+    return jhooth;
+}
+
+fn isInWater(worldGetFn, x, y, z) {
+    let bFoot = worldGetFn(math.floor(x), math.floor(y + 0.2), math.floor(z));
+    let bHead = worldGetFn(math.floor(x), math.floor(y + 1.4), math.floor(z));
+    return bFoot == blocks.BLOCK_WATER || bHead == blocks.BLOCK_WATER;
+}
+
+fn isHeadUnderwater(worldGetFn, x, y, z) {
+    return worldGetFn(math.floor(x), math.floor(y + 1.55), math.floor(z)) == blocks.BLOCK_WATER;
+}
+
+fn isTouchingLava(worldGetFn, x, y, z) {
+    let b0 = worldGetFn(math.floor(x), math.floor(y + 0.1), math.floor(z));
+    let b1 = worldGetFn(math.floor(x), math.floor(y + 0.9), math.floor(z));
+    return b0 == blocks.BLOCK_LAVA || b1 == blocks.BLOCK_LAVA;
+}
+
+fn stepPlayer(player, worldGetFn, hasChunkFn, moveFwd, moveRight, wantJump, wantCrouch, wantSprint, dt) {
+    let clDt = math.clamp(dt, 0.001, 0.05);
+    let sinY = math.sin(player["yaw"]);
+    let cosY = math.cos(player["yaw"]);
+
+    let fwdX = sinY;
+    let fwdZ = -cosY;
+    let rightX = cosY;
+    let rightZ = sinY;
+
+    let wishX = fwdX * moveFwd + rightX * moveRight;
+    let wishZ = fwdZ * moveFwd + rightZ * moveRight;
+    let wLen = math.sqrt(wishX * wishX + wishZ * wishZ);
+    if (wLen > 1.0) {
+        wishX = wishX / wLen;
+        wishZ = wishZ / wLen;
+    }
+
+    let inWater = isInWater(worldGetFn, player["x"], player["y"], player["z"]);
+    let onLadder = isOnLadder(worldGetFn, player["x"], player["y"], player["z"]);
+    let flying = player["flying"];
+    let baseSpeed = flying ? FLY_SPEED : (wantSprint ? SPRINT_SPEED : (wantCrouch ? CROUCH_SPEED : WALK_SPEED));
+    if (inWater && !flying) {
+        baseSpeed = SWIM_SPEED;
+    }
+
+    let targetVx = wishX * baseSpeed;
+    let targetVz = wishZ * baseSpeed;
+    let accel = flying ? 10.0 : (inWater ? 6.0 : (player["onGround"] ? 18.0 : 8.0));
+    let blend = math.clamp(accel * clDt, 0.0, 1.0);
+    player["vx"] = player["vx"] + (targetVx - player["vx"]) * blend;
+    player["vz"] = player["vz"] + (targetVz - player["vz"]) * blend;
+    if (math.abs(wishX) < 0.001 && math.abs(player["vx"]) < 0.005) { player["vx"] = 0.0; }
+    if (math.abs(wishZ) < 0.001 && math.abs(player["vz"]) < 0.005) { player["vz"] = 0.0; }
+
+    let prevOnGround = player["onGround"];
+    let preVy = player["vy"];
+    let fallDmg = 0;
+
+    if (flying) {
+        let targetVy = 0.0;
+        if (wantJump) { targetVy = 7.5; }
+        else if (wantCrouch) { targetVy = -7.5; }
+        let vBlend = math.clamp(12.0 * clDt, 0.0, 1.0);
+        player["vy"] = player["vy"] + (targetVy - player["vy"]) * vBlend;
+    } else if (onLadder) {
+        if (wantJump || moveFwd > 0.2) {
+            player["vy"] = 4.0;
+        } else if (wantCrouch) {
+            player["vy"] = 0.0;
+        } else if (moveFwd < -0.2) {
+            player["vy"] = -2.8;
+        } else {
+            player["vy"] = 0.0;
+        }
+        preVy = 0.0;
+    } else if (inWater) {
+        player["vy"] = player["vy"] - 7.0 * clDt;
+        if (wantJump) {
+            player["vy"] = 4.6;
+        }
+        player["vy"] = math.clamp(player["vy"], -5.5, 6.0);
+    } else {
+        player["vy"] = player["vy"] - 24.0 * clDt;
+        if (player["vy"] < -36.0) { player["vy"] = -36.0; }
+        if (wantJump && player["onGround"]) {
+            player["vy"] = 8.4;
+            player["onGround"] = jhooth;
+        }
+    }
+
+    let subSteps = (math.abs(player["vy"] * clDt) > 0.25) ? 4 : 2;
+    let subDt = clDt / subSteps;
+    player["onGround"] = jhooth;
+
+    for s in 0..subSteps {
+        // Y axis
+        if (hasChunkFn(player["x"], player["z"])) {
+            let ny = player["y"] + player["vy"] * subDt;
+            if (!collidesBox(worldGetFn, player["x"], ny, player["z"])) {
+                player["y"] = ny;
+            } else {
+                if (player["vy"] < 0.0) {
+                    player["onGround"] = sach;
+                    if (!prevOnGround && !flying && !inWater && !onLadder && preVy < -12.5) {
+                        let sev = math.floor((-preVy - 11.5) * 1.1);
+                        if (sev > fallDmg) { fallDmg = sev; }
+                    }
+                }
+                player["vy"] = 0.0;
+            }
+        }
+
+        // X axis + half-height slab (0.5m) & 1-block step-up
+        let nx = player["x"] + player["vx"] * subDt;
+        if (hasChunkFn(nx, player["z"])) {
+            if (!collidesBox(worldGetFn, nx, player["y"], player["z"])) {
+                player["x"] = nx;
+            } else if ((player["onGround"] || inWater || onLadder) && !collidesBox(worldGetFn, nx, player["y"] + 0.55, player["z"])) {
+                player["x"] = nx;
+                player["y"] = player["y"] + 0.52;
+            } else if (player["onGround"] && !collidesBox(worldGetFn, nx, player["y"] + 1.05, player["z"])) {
+                player["x"] = nx;
+                player["y"] = player["y"] + 1.02;
+            } else {
+                player["vx"] = 0.0;
+            }
+        }
+
+        // Z axis + half-height slab (0.5m) & 1-block step-up
+        let nz = player["z"] + player["vz"] * subDt;
+        if (hasChunkFn(player["x"], nz)) {
+            if (!collidesBox(worldGetFn, player["x"], player["y"], nz)) {
+                player["z"] = nz;
+            } else if ((player["onGround"] || inWater || onLadder) && !collidesBox(worldGetFn, player["x"], player["y"] + 0.55, nz)) {
+                player["z"] = nz;
+                player["y"] = player["y"] + 0.52;
+            } else if (player["onGround"] && !collidesBox(worldGetFn, player["x"], player["y"] + 1.05, nz)) {
+                player["z"] = nz;
+                player["y"] = player["y"] + 1.02;
+            } else {
+                player["vz"] = 0.0;
+            }
+        }
+    }
+
+    if (player["y"] < 1.0) {
+        player["y"] = 1.0;
+        player["vy"] = 0.0;
+        player["onGround"] = sach;
+    }
+
+    // Auto-disengage Creative Flight when descending onto solid ground
+    if (flying && player["onGround"] && wantCrouch) {
+        player["flying"] = jhooth;
+    }
+
+    return {
+        "inWater": inWater,
+        "headWater": isHeadUnderwater(worldGetFn, player["x"], player["y"], player["z"]),
+        "inLava": isTouchingLava(worldGetFn, player["x"], player["y"], player["z"]),
+        "onLadder": onLadder,
+        "fallDmg": fallDmg
+    };
+}
+
+fn overlapsBlock(px, py, pz, bx, by, bz) {
+    if (bx + 1.0 <= px - HALF_W || bx >= px + HALF_W) { return jhooth; }
+    if (by + 1.0 <= py || by >= py + PLAYER_H) { return jhooth; }
+    if (bz + 1.0 <= pz - HALF_W || bz >= pz + HALF_W) { return jhooth; }
+    return sach;
+}

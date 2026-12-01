@@ -9,6 +9,7 @@
 #include "../types/TypeChecker.h"
 #include "../utils/StringInterner.h"
 #include "../interpreter/Interpreter.h"
+#include "../compiler/NativeCompiler.h"
 #include "../packager/IconAssets.h"
 #include "../packager/MemePackager.h"
 #include "../server/MemeSsrRouter.h"
@@ -113,6 +114,51 @@ static bool expectError(const std::string &code, const std::string &expectedSubs
         std::string msg = e.what();
         return msg.find(expectedSubstring) != std::string::npos;
     }
+}
+
+static std::string runNativeAndCapture(const std::string &code)
+{
+    namespace fs = std::filesystem;
+    static int aotTestCounter = 0;
+    fs::path tmpDir = fs::temp_directory_path() / ("meme_aot_test_" + std::to_string(++aotTestCounter));
+    fs::remove_all(tmpDir);
+    fs::create_directories(tmpDir);
+
+    Lexer lexer(code);
+    auto tokens = lexer.tokenize();
+    Parser parser(tokens);
+    auto program = parser.parseProgram();
+
+    CompileOptions opts;
+    opts.outputPath = (tmpDir / "test_bin").string();
+    opts.usePch = false;
+    opts.optimize = false;
+
+    CompileResult res = NativeCompiler::compile(program, opts, "test_bin");
+    if (!res.success)
+    {
+        std::string err = res.errorMessage;
+        fs::remove_all(tmpDir);
+        throw std::runtime_error("Native compilation failed:\n" + err);
+    }
+
+    fs::path outPath = tmpDir / "stdout.txt";
+    std::string runCmd = "\"" + res.binaryPath + "\" > \"" + outPath.string() + "\" 2>&1";
+    int rc = std::system(runCmd.c_str());
+
+    std::string captured;
+    {
+        std::ifstream ifs(outPath);
+        std::stringstream ss;
+        ss << ifs.rdbuf();
+        captured = ss.str();
+    }
+    fs::remove_all(tmpDir);
+    if (rc != 0)
+    {
+        throw std::runtime_error("Native binary exited non-zero (" + std::to_string(rc) + "): " + captured);
+    }
+    return captured;
 }
 
 void testLexer()
@@ -2461,7 +2507,7 @@ static void testStandardLibraries()
     assert(mathOut.find("math_comb=10") != std::string::npos);
     assert(mathOut.find("math_perm=20") != std::string::npos);
     assert(mathOut.find("math_hypot=5.0") != std::string::npos);
-    assert(mathOut.find("math_clamp=10.0") != std::string::npos);
+    assert(mathOut.find("math_clamp=10") != std::string::npos);
 
     // 2. Random / Tukka
     std::string randCode = R"raw(
@@ -3773,6 +3819,263 @@ jugaad GET(ctx) {
     std::cout << "PASSED\n";
 }
 
+void testM1LanguageTypeCheckerAndStdlibParity()
+{
+    std::cout << "[TEST] M1 Language (Bitwise, Compound Assign, Numeric Precision, MemeBytes, Random/Math AOT Parity)... " << std::flush;
+
+    // 1. Lexer & Parser Disambiguation for & vs && vs &= vs bitwise ops
+    {
+        Lexer lx("a & b | c ^ d ~e << 1 >> 2 &= |= ^= <<= >>= += -= *= /= %=");
+        auto toks = lx.tokenize();
+        assert(toks[1].type == TokenType::ADDRESS_OF && toks[1].value == "&");
+        assert(toks[3].type == TokenType::BIT_OR);
+        assert(toks[5].type == TokenType::BIT_XOR);
+        assert(toks[7].type == TokenType::BIT_NOT);
+        assert(toks[9].type == TokenType::SHL);
+        assert(toks[11].type == TokenType::SHR);
+        assert(toks[13].type == TokenType::BIT_AND_ASSIGN);
+        assert(toks[14].type == TokenType::BIT_OR_ASSIGN);
+        assert(toks[15].type == TokenType::BIT_XOR_ASSIGN);
+        assert(toks[16].type == TokenType::SHL_ASSIGN);
+        assert(toks[17].type == TokenType::SHR_ASSIGN);
+        assert(toks[18].type == TokenType::PLUS_ASSIGN);
+        assert(toks[19].type == TokenType::MINUS_ASSIGN);
+        assert(toks[20].type == TokenType::MUL_ASSIGN);
+        assert(toks[21].type == TokenType::DIV_ASSIGN);
+        assert(toks[22].type == TokenType::MOD_ASSIGN);
+    }
+
+    // Infix & parses as BinaryExpr(BIT_AND), while a & &b parses right side as AddressOfExpr
+    {
+        Lexer lx("a & &b;");
+        auto toks = lx.tokenize();
+        Parser p(toks);
+        auto prog = p.parseProgram();
+        assert(prog.size() == 1);
+        auto *es = dynamic_cast<ExprStmt *>(prog[0].get());
+        auto *bin = es ? dynamic_cast<BinaryExpr *>(es->expression.get()) : nullptr;
+        assert(bin != nullptr && bin->op.type == TokenType::BIT_AND);
+        assert(dynamic_cast<IdentifierExpr *>(bin->left.get()) != nullptr);
+        assert(dynamic_cast<AddressOfExpr *>(bin->right.get()) != nullptr);
+    }
+
+    // Keyword alias 'patta' must NOT parse as infix bitwise AND
+    {
+        bool threw = false;
+        try
+        {
+            Lexer lx("a patta b;");
+            auto toks = lx.tokenize();
+            Parser p(toks);
+            p.parseProgram();
+        }
+        catch (const std::exception &)
+        {
+            threw = true;
+        }
+        assert(threw);
+    }
+
+    // 2. TypeChecker Numeric Precision & Bitwise / Const Validation
+    assert(checkTypeOnly("pakad f: float32 = 3.14f + 1.0f;"));
+    assert(checkTypeOnly("pakad f2: float32 = f32(2.5) + i32(1);"));
+    assert(checkTypeOnly("pakad b: byte = 10b + 20b; b &= 0x0F;"));
+    assert(checkTypeOnly("pakad i: int32 = i32(10) + 5b; i |= 3;"));
+    assert(checkTypeOnly("pakad buf = b\"AB\"; pakad x: byte = buf[0] & 15b; pakad x2: byte = buf[0] & byte(0x0F);"));
+
+    assert(expectTypeError("dikha 3.14 & 1;", "Bitwise operator"));
+    assert(expectTypeError("dikha 1 | \"x\";", "Bitwise operator"));
+    assert(expectTypeError("dikha ~1.5;", "Unary operator '~'"));
+    assert(expectTypeError("dikha 3.5 % 2;", "Operator '%'"));
+    assert(expectTypeError("atal x = 5; x &= 1;", "Constant / atal"));
+    assert(expectTypeError("atal y = 10; pakad p = &y; *p |= 1;", "atal pointer"));
+
+    // 3. Interpreter Bitwise Operator Overloading (tantrik ~, &, |, ^, <<, >>)
+    {
+        std::string opCode = R"raw(
+            biradari Mask {
+                kaam shuru(v) { khud.v = v; }
+                tantrik ~( ) { de Mask(~khud.v & 0xFF); }
+                tantrik &(other) { de Mask(khud.v & other.v); }
+                tantrik |(other) { de Mask(khud.v | other.v); }
+                tantrik ^(other) { de Mask(khud.v ^ other.v); }
+                tantrik <<(n) { de Mask(khud.v << n); }
+                tantrik >>(n) { de Mask(khud.v >> n); }
+            }
+            pakad m1 = Mask(0x0F);
+            pakad m2 = Mask(0x33);
+            dikha (~m1).v;
+            dikha (m1 & m2).v;
+            dikha (m1 | m2).v;
+            dikha (m1 ^ m2).v;
+            dikha (m1 << 2).v;
+            dikha (m2 >> 1).v;
+        )raw";
+        std::string opOut = runWithTypeCheck(opCode);
+        assert(opOut == "240\n3\n63\n60\n60\n25\n");
+    }
+
+    // 4. Interpreter vs AOT Parity: Bitwise, Precedence, Compound Assign & Single Evaluation
+    {
+        std::string parityBitwise = R"raw(
+            pakad a = 0xAA;
+            pakad b = 0x55;
+            dikha a & b;
+            dikha a | b;
+            dikha a ^ 0xFF;
+            dikha (~0) & 0xFF;
+            dikha 1 + 2 & 3;
+            dikha (1 << 4) | (1 << 2);
+            dikha -16 >> 2;
+            dikha 1 << 64;
+            dikha (-8) >> 64;
+
+            pakad calls = 0;
+            kaam nextIdx() {
+                calls += 1;
+                de 1;
+            }
+            pakad arr = [10, 0x0A, 30];
+            arr[nextIdx()] |= 0x05;
+            dikha calls;
+            dikha arr[1];
+
+            pakad c = 10;
+            c += 5;
+            c -= 3;
+            c *= 2;
+            c /= 4;
+            c %= 4;
+            c <<= 3;
+            c |= 3;
+            c ^= 1;
+            c &= 15;
+            c >>= 1;
+            dikha c;
+
+            pakad buf = bytes.from_hex("0102");
+            buf[0] |= buf[1];
+            buf[1] ^= 0xFF;
+            dikha buf.to_hex();
+
+            pakad target = 0xF0;
+            pakad p = &target;
+            *p &= 0x3F;
+            *p |= 0x05;
+            dikha target;
+        )raw";
+        std::string interpOut = runWithTypeCheck(parityBitwise);
+        std::string nativeOut = runNativeAndCapture(parityBitwise);
+        assert(interpOut == "0\n255\n85\n255\n3\n20\n-4\n0\n-1\n1\n15\n1\n03fd\n53\n");
+        assert(interpOut == nativeOut);
+    }
+
+    // 5. Interpreter vs AOT Parity: ByteExpr, int32, float32, kya_hai, point_wala, bina_point
+    {
+        std::string parityNum = R"raw(
+            pakad b = 65b;
+            pakad b2 = 200b;
+            dikha b;
+            dikha f"{b}";
+            dikha kya_hai(b);
+            dikha 200b + 50b;
+            dikha ~200b;
+            dikha point_wala(b);
+            dikha bina_point(b);
+            dikha band(b2, 15b);
+
+            pakad i = int32(42);
+            pakad f = 3.25f;
+            dikha kya_hai(i);
+            dikha kya_hai(f);
+            dikha i + 8;
+            dikha f + 1.5f;
+        )raw";
+        std::string interpOut = runWithTypeCheck(parityNum);
+        std::string nativeOut = runNativeAndCapture(parityNum);
+        assert(interpOut == nativeOut);
+    }
+
+    // 6. Interpreter vs AOT Parity: MemeBytes Binary Packing Helpers
+    {
+        std::string parityBytes = R"raw(
+            pakad buf = bytes();
+            buf.reserve(64);
+            buf.push_u16_le(0x1234).push_u32_le(0xDEADBEEF).push_f32_le(12.5f);
+            dikha buf.length();
+            dikha buf.read_u16_le(0);
+            dikha buf.read_u32_le(2);
+            dikha buf.read_f32_le(6);
+            buf.write_f32_le(6, -3.25f);
+            dikha buf.read_f32_le(6);
+            dikha buf.to_hex();
+            buf.fill(0x55, 2, 6);
+            dikha buf.to_hex();
+            buf.fill(0xAA);
+            dikha buf.to_hex();
+            buf.clear();
+            dikha buf.length();
+        )raw";
+        std::string interpOut = runWithTypeCheck(parityBytes);
+        std::string nativeOut = runNativeAndCapture(parityBytes);
+        assert(interpOut == nativeOut);
+
+        assert(expectError("pakad b = bytes(2); dikha b.read_f32_le(0);", "out of bounds"));
+        assert(expectError("pakad b = bytes(2); b.write_f32_le(0, 1.0);", "out of bounds"));
+        assert(expectError("pakad b = bytes(); b.reserve(-1);", "negative"));
+    }
+
+    // 7. Interpreter vs AOT Parity: RandomModule deterministic seed + MathModule / hisab
+    {
+        std::string parityStdlib = R"raw(
+            random.seed(12345);
+            pakad r1 = random.randint(1, 1000);
+            pakad r2 = random.randint(1, 1000);
+            pakad u1 = math.round(random.uniform(0.0, 100.0), 4);
+            pakad c1 = random.choice(["alpha", "beta", "gamma", "delta"]);
+            pakad list1 = [1, 2, 3, 4, 5];
+            random.shuffle(list1);
+            pakad samp = random.sample([10, 20, 30, 40, 50], 3);
+            pakad t1 = math.round(hisab.tukka(), 4);
+            pakad t2 = hisab.tukka_num(10, 50);
+            dikha f"{r1},{r2},{u1},{c1},{list1},{samp},{t1},{t2}";
+
+            random.seed(12345);
+            pakad r1b = random.randint(1, 1000);
+            dikha r1 == r1b;
+
+            dikha hisab.cbrt(27);
+            dikha math.round(3.6);
+            dikha math.trunc(-3.9);
+            dikha math.floor(3.9);
+            dikha math.ceil(3.1);
+            dikha math.min(3, 7);
+            dikha math.max(3, 7);
+            dikha math.clamp(15, 0, 10);
+            dikha math.hypot(3, 4);
+            dikha math.round(math.degrees(math.pi), 2);
+            dikha math.round(math.radians(180), 4);
+            dikha math.round(math.asin(0.0) + math.acos(1.0) + math.atan(0.0) + math.atan2(0.0, 1.0), 4);
+            dikha math.round(math.asinh(0.0) + math.acosh(1.0) + math.atanh(0.0), 4);
+            dikha math.round(hisab.tau, 4);
+
+            import "math" as { sqrt, min, max, clamp };
+            import "random" as { randint, seed };
+            seed(99);
+            dikha randint(1, 100);
+            dikha min(9, 4);
+            dikha max(9, 4);
+            dikha clamp(25, 0, 10);
+            dikha sqrt(49);
+        )raw";
+        std::string interpOut = runWithTypeCheck(parityStdlib);
+        std::string nativeOut = runNativeAndCapture(parityStdlib);
+        assert(interpOut == nativeOut);
+    }
+
+    std::cout << "PASSED\n";
+}
+
 int main()
 {
     std::cout << "========================================\n";
@@ -3809,6 +4112,7 @@ int main()
     testPlatformAndPermissionsAndManifest();
     testPureMemeEvalAndWebHostingArtifacts();
     testWebDomFontsIconsMotionJsBridgeAndSsr();
+    testM1LanguageTypeCheckerAndStdlibParity();
 
     std::cout << "========================================\n";
     std::cout << "✅ ALL TESTS PASSED SUCCESSFULLY! Wah bete mauj kardi!\n";

@@ -524,7 +524,7 @@ public:
 
     int runNativeWindow(const std::string &title, int width = 1040, int height = 720) {
         if (std::getenv("MEME_HEADLESS") != nullptr) {
-            triggerUiRerender();
+            if (session.needsRender) triggerUiRerender();
             return 0;
         }
         if (customHostRunner) {
@@ -2394,21 +2394,39 @@ inline MemeValue build_egui_module(const MemeValue &baseUi) {
 
     em["step"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
         auto &rt = aot_ui();
-        double dt = !a.empty() ? a[0].as_double() : 16.0;
-        if (a.size() > 2) {
-            rt.session.input.prevPointerX = rt.session.input.pointerX;
-            rt.session.input.prevPointerY = rt.session.input.pointerY;
-            rt.session.input.pointerX = static_cast<float>(a[1].as_double());
-            rt.session.input.pointerY = static_cast<float>(a[2].as_double());
+        double dt = 16.0;
+        bool pressClick = false;
+        if (!a.empty() && a[0].type == MemeValue::TYPE_MAP) {
+            if (a[0].has("dt")) dt = a[0].get("dt").as_double();
+            if (a[0].has("keyDown")) rt.session.input.recordKeyDown(a[0].get("keyDown").to_string());
+            if (a[0].has("keyUp")) rt.session.input.recordKeyUp(a[0].get("keyUp").to_string());
+            if (a[0].has("mouseDeltaX")) rt.session.input.mouseDeltaX += a[0].get("mouseDeltaX").as_double();
+            if (a[0].has("mouseDeltaY")) rt.session.input.mouseDeltaY += a[0].get("mouseDeltaY").as_double();
+            if (a[0].has("x") && a[0].has("y")) {
+                rt.session.input.prevPointerX = rt.session.input.pointerX;
+                rt.session.input.prevPointerY = rt.session.input.pointerY;
+                rt.session.input.pointerX = static_cast<float>(a[0].get("x").as_double());
+                rt.session.input.pointerY = static_cast<float>(a[0].get("y").as_double());
+            }
+            if (a[0].has("down")) pressClick = a[0].get("down").is_truthy();
+        } else {
+            dt = !a.empty() ? a[0].as_double() : 16.0;
+            if (a.size() > 2) {
+                rt.session.input.prevPointerX = rt.session.input.pointerX;
+                rt.session.input.prevPointerY = rt.session.input.pointerY;
+                rt.session.input.pointerX = static_cast<float>(a[1].as_double());
+                rt.session.input.pointerY = static_cast<float>(a[2].as_double());
+            }
+            if (a.size() > 3 && a[3].is_truthy()) pressClick = true;
         }
-        if (a.size() > 3 && a[3].is_truthy()) {
+        if (pressClick) {
             rt.session.input.mousePressed[0] = true;
             rt.session.input.mouseDown[0] = true;
             rt.session.input.mouseReleased[0] = false;
         }
         rt.session.tick(dt);
         rt.triggerUiRerender();
-        if (a.size() > 3 && a[3].is_truthy()) {
+        if (pressClick) {
             rt.session.input.mousePressed[0] = false;
             rt.session.input.mouseDown[0] = false;
             rt.session.input.mouseReleased[0] = true;
@@ -2416,6 +2434,156 @@ inline MemeValue build_egui_module(const MemeValue &baseUi) {
             rt.session.input.mouseReleased[0] = false;
         }
         return MemeValue(static_cast<int64_t>(rt.session.lastCmds.size()));
+    });
+
+    // --- M2 3D Graphics APIs ---
+    em["gfxCreateTexture"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        if (a.size() < 3 || a[2].type != MemeValue::TYPE_BYTES || !a[2].bytes_val) {
+            return MemeValue(static_cast<int64_t>(-1));
+        }
+        int w = static_cast<int>(a[0].as_int());
+        int h = static_cast<int>(a[1].as_int());
+        bool nearest = a.size() > 3 ? a[3].is_truthy() : true;
+        return MemeValue(static_cast<int64_t>(aot_ui().session.gfxCreateTexture(w, h, *a[2].bytes_val, nearest)));
+    });
+    em["gfxUpdateTexture"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        if (a.size() < 4 || a[3].type != MemeValue::TYPE_BYTES || !a[3].bytes_val) {
+            return MemeValue(false);
+        }
+        return MemeValue(aot_ui().session.gfxUpdateTexture(
+            static_cast<int>(a[0].as_int()), static_cast<int>(a[1].as_int()),
+            static_cast<int>(a[2].as_int()), *a[3].bytes_val));
+    });
+    em["gfxDestroyTexture"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        if (a.empty()) return MemeValue(false);
+        return MemeValue(aot_ui().session.gfxDestroyTexture(static_cast<int>(a[0].as_int())));
+    });
+    em["gfxCreateMesh"] = meme_fn([](const std::vector<MemeValue> &) -> MemeValue {
+        return MemeValue(static_cast<int64_t>(aot_ui().session.gfxCreateMesh()));
+    });
+    em["gfxSetMesh"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        if (a.size() < 3 || a[1].type != MemeValue::TYPE_BYTES || !a[1].bytes_val ||
+            a[2].type != MemeValue::TYPE_BYTES || !a[2].bytes_val) {
+            return MemeValue(false);
+        }
+        return MemeValue(aot_ui().session.gfxSetMesh(
+            static_cast<int>(a[0].as_int()), *a[1].bytes_val, *a[2].bytes_val));
+    });
+    em["gfxDestroyMesh"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        if (a.empty()) return MemeValue(false);
+        return MemeValue(aot_ui().session.gfxDestroyMesh(static_cast<int>(a[0].as_int())));
+    });
+    em["gfxBegin3D"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        auto f = [&](size_t idx, float def) -> float { return idx < a.size() ? static_cast<float>(a[idx].as_double()) : def; };
+        aot_ui().session.gfxBegin3D(f(0, 0), f(1, 0), f(2, 0), f(3, 0), f(4, 0),
+                                    f(5, 70.0f), f(6, 0.1f), f(7, 200.0f),
+                                    f(8, 0.53f), f(9, 0.81f), f(10, 0.92f),
+                                    f(11, 48.0f), f(12, 128.0f));
+        return MemeValue();
+    });
+    em["gfxDrawMesh"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        if (a.size() < 2) return MemeValue(false);
+        int mid = static_cast<int>(a[0].as_int());
+        int tid = static_cast<int>(a[1].as_int());
+        auto f = [&](size_t idx, float def) -> float { return idx < a.size() ? static_cast<float>(a[idx].as_double()) : def; };
+        int passMode = a.size() > 7 ? static_cast<int>(a[7].as_int()) : 0;
+        return MemeValue(aot_ui().session.gfxDrawMesh(mid, tid, f(2, 0), f(3, 0), f(4, 0), f(5, 0), f(6, 1.0f), passMode));
+    });
+    em["gfxEnd3D"] = meme_fn([](const std::vector<MemeValue> &) -> MemeValue {
+        aot_ui().session.gfxEnd3D();
+        return MemeValue();
+    });
+
+    // --- M2 Unified Game Input APIs ---
+    em["isKeyDown"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        if (a.empty()) return MemeValue(false);
+        std::string k = MemeUI::UiInputState::normalizeKeyName(a[0].to_string());
+        return MemeValue(aot_ui().session.input.downKeys.count(k) > 0);
+    });
+    em["wasKeyPressed"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        if (a.empty()) return MemeValue(false);
+        std::string k = MemeUI::UiInputState::normalizeKeyName(a[0].to_string());
+        return MemeValue(aot_ui().session.input.pressedKeys.count(k) > 0);
+    });
+    em["wasKeyReleased"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        if (a.empty()) return MemeValue(false);
+        std::string k = MemeUI::UiInputState::normalizeKeyName(a[0].to_string());
+        return MemeValue(aot_ui().session.input.releasedKeys.count(k) > 0);
+    });
+    em["setPointerLock"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        bool on = !a.empty() && a[0].is_truthy();
+        aot_ui().session.input.pointerLocked = on;
+        if (aot_ui().session.setPointerLockHook) aot_ui().session.setPointerLockHook(on);
+        return MemeValue(true);
+    });
+    em["isPointerLocked"] = meme_fn([](const std::vector<MemeValue> &) -> MemeValue {
+        return MemeValue(aot_ui().session.input.pointerLocked);
+    });
+    em["mouseDeltaX"] = meme_fn([](const std::vector<MemeValue> &) -> MemeValue {
+        return MemeValue(aot_ui().session.input.mouseDeltaX);
+    });
+    em["mouseDeltaY"] = meme_fn([](const std::vector<MemeValue> &) -> MemeValue {
+        return MemeValue(aot_ui().session.input.mouseDeltaY);
+    });
+    em["mouseX"] = meme_fn([](const std::vector<MemeValue> &) -> MemeValue {
+        return MemeValue(static_cast<double>(aot_ui().session.input.pointerX));
+    });
+    em["mouseY"] = meme_fn([](const std::vector<MemeValue> &) -> MemeValue {
+        return MemeValue(static_cast<double>(aot_ui().session.input.pointerY));
+    });
+    em["isMouseDown"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        int b = a.empty() ? 0 : static_cast<int>(a[0].as_int());
+        return MemeValue(b >= 0 && b < 3 && aot_ui().session.input.mouseDown[b]);
+    });
+    em["wasMousePressed"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        int b = a.empty() ? 0 : static_cast<int>(a[0].as_int());
+        return MemeValue(b >= 0 && b < 3 && aot_ui().session.input.mousePressed[b]);
+    });
+    em["wheelDelta"] = meme_fn([](const std::vector<MemeValue> &) -> MemeValue {
+        return MemeValue(static_cast<double>(aot_ui().session.input.wheelDeltaY));
+    });
+    em["setGameTouchMode"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        aot_ui().session.input.gameTouchMode = !a.empty() && a[0].is_truthy();
+        return MemeValue(true);
+    });
+    em["getTouches"] = meme_fn([](const std::vector<MemeValue> &) -> MemeValue {
+        auto l = std::make_shared<std::vector<MemeValue>>();
+        for (const auto &tp : aot_ui().session.input.touches) {
+            l->push_back(make_map({
+                {"id", MemeValue(static_cast<int64_t>(tp.id))},
+                {"x", MemeValue(tp.x)},
+                {"y", MemeValue(tp.y)},
+                {"dx", MemeValue(tp.dx)},
+                {"dy", MemeValue(tp.dy)},
+                {"phase", MemeValue(tp.phase)}
+            }));
+        }
+        return MemeValue(l);
+    });
+    em["getGamepads"] = meme_fn([](const std::vector<MemeValue> &) -> MemeValue {
+        auto l = std::make_shared<std::vector<MemeValue>>();
+        for (const auto &gp : aot_ui().session.input.gamepads) {
+            auto axesList = std::make_shared<std::vector<MemeValue>>();
+            for (double ax : gp.axes) axesList->push_back(MemeValue(ax));
+            auto btnList = std::make_shared<std::vector<MemeValue>>();
+            for (bool b : gp.buttons) btnList->push_back(MemeValue(b));
+            l->push_back(make_map({
+                {"id", MemeValue(static_cast<int64_t>(gp.id))},
+                {"connected", MemeValue(gp.connected)},
+                {"axes", MemeValue(axesList)},
+                {"buttons", MemeValue(btnList)}
+            }));
+        }
+        return MemeValue(l);
+    });
+    em["setTargetFps"] = em["set_target_fps"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        int fps = a.empty() ? 0 : static_cast<int>(a[0].as_int());
+        fps = std::clamp(fps, 0, 240);
+        aot_ui().session.targetFps = fps;
+        return MemeValue(static_cast<int64_t>(fps));
+    });
+    em["getTargetFps"] = em["get_target_fps"] = meme_fn([](const std::vector<MemeValue> &) -> MemeValue {
+        return MemeValue(static_cast<int64_t>(aot_ui().session.targetFps));
     });
 
     MemeValue legacyShow = baseUi.get("show");
@@ -2433,6 +2601,9 @@ inline MemeValue build_egui_module(const MemeValue &baseUi) {
             if (a.size() > 3) vh = static_cast<float>(a[3].as_double());
         }
         setupImm(fn, vw, vh);
+        if (std::getenv("MEME_HEADLESS") != nullptr) {
+            return MemeValue(true);
+        }
         aot_ui().runNativeWindow(title, static_cast<int>(vw), static_cast<int>(vh));
         return MemeValue(true);
     });

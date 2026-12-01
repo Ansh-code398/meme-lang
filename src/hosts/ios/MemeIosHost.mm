@@ -12,6 +12,7 @@
 #include "../../ui/MemeUiTessellator.h"
 #include "../../ui/MemeUiRuntime.h"
 #include "../../platform/MemeNativeApis.h"
+#include "../apple/MemeAppleGfxAudio.h"
 #include <dlfcn.h>
 #import <objc/message.h>
 #include <algorithm>
@@ -1077,11 +1078,14 @@ void bindIosNativeHooks() {
     uint64_t _atlasVersion;
     CAMetalLayer *_metalLayer;
     UITouch *_activeTouch;
+    NSMutableArray<UITouch *> *_trackedTouches;
     CGPoint _touchStartPt;
     CGPoint _lastTouchPt;
     BOOL _touchScrolled;
     float _scrollVelX;
     float _scrollVelY;
+    MemeAppleHost::MemeApple3DRenderer _3d;
+    bool _3dReady;
 }
 
 + (Class)layerClass {
@@ -1125,7 +1129,8 @@ void bindIosNativeHooks() {
 
 - (void)setupRenderer {
     _useMetal = NO;
-    self.multipleTouchEnabled = NO;
+    self.multipleTouchEnabled = YES;
+    _trackedTouches = [[NSMutableArray alloc] init];
     self.backgroundColor = uiColorFromHex("#020617", 1.0f);
 
     _device = MTLCreateSystemDefaultDevice();
@@ -1173,6 +1178,8 @@ void bindIosNativeHooks() {
     _metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     CGFloat initScale = self.traitCollection.displayScale > 0 ? self.traitCollection.displayScale : 2.0;
     _metalLayer.contentsScale = initScale;
+    _3dReady = _3d.init(_device);
+    MemeAppleHost::installAudioHook();
     _useMetal = YES;
 }
 
@@ -1199,7 +1206,8 @@ void bindIosNativeHooks() {
     float vh = static_cast<float>(self.bounds.size.height);
     if (vw <= 1.0f || vh <= 1.0f) return;
 
-    if (_session->needsRender || _session->lastMesh.vertices.empty()) {
+    MemeAppleHost::pollGamepads(*_session);
+    if (_session->needsRender || _session->lastMesh.vertices.empty() || _session->isImmediateMode) {
         _session->renderFrame(vw, vh);
     }
     uint64_t curAtlasVer = MemeUI::FontAtlas::getAtlasVersion();
@@ -1217,18 +1225,27 @@ void bindIosNativeHooks() {
         return;
     }
 
+    const bool has3d = (_3dReady && !_session->gfxPasses.empty());
+    if (has3d) {
+        _3d.syncResources(_session->gfxTextures, _session->gfxMeshes);
+    }
+
     CGFloat scale = _metalLayer.contentsScale > 0 ? _metalLayer.contentsScale : 1.0;
     @autoreleasepool {
         id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
         if (!drawable) return;
 
+        id<MTLCommandBuffer> cmdBuf = [_queue commandBuffer];
+        if (has3d) {
+            _3d.renderPasses(cmdBuf, drawable.texture, _session->gfxPasses);
+        }
+
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = drawable.texture;
-        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].loadAction = has3d ? MTLLoadActionLoad : MTLLoadActionClear;
         pass.colorAttachments[0].clearColor = MTLClearColorMake(0.008, 0.024, 0.09, 1.0);
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
 
-        id<MTLCommandBuffer> cmdBuf = [_queue commandBuffer];
         id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:pass];
 
         const auto &mesh = _session->lastMesh;
@@ -1270,22 +1287,53 @@ void bindIosNativeHooks() {
     }
 }
 
+- (void)upsertTouchPoint:(UITouch *)t phase:(const char *)phaseStr {
+    if (!_session || !t) return;
+    int64_t tid = static_cast<int64_t>(reinterpret_cast<uintptr_t>(t));
+    CGPoint pt = [t locationInView:self];
+    CGPoint prev = [t previousLocationInView:self];
+    for (auto &tp : _session->input.touches) {
+        if (tp.id == tid) {
+            tp.dx += static_cast<double>(pt.x - prev.x);
+            tp.dy += static_cast<double>(pt.y - prev.y);
+            tp.x = static_cast<double>(pt.x);
+            tp.y = static_cast<double>(pt.y);
+            tp.phase = phaseStr;
+            return;
+        }
+    }
+    MemeUI::UiInputState::TouchPoint nt;
+    nt.id = tid;
+    nt.x = static_cast<double>(pt.x);
+    nt.y = static_cast<double>(pt.y);
+    nt.dx = 0.0;
+    nt.dy = 0.0;
+    nt.phase = phaseStr;
+    _session->input.touches.push_back(std::move(nt));
+}
+
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
     if (!_session) return;
-    UITouch *t = [touches anyObject];
+    for (UITouch *ut in touches) {
+        if (![_trackedTouches containsObject:ut]) [_trackedTouches addObject:ut];
+        [self upsertTouchPoint:ut phase:"down"];
+    }
+    UITouch *t = _activeTouch ? _activeTouch : [touches anyObject];
     if (!t) return;
-    _activeTouch = t;
-    CGPoint pt = [t locationInView:self];
-    _touchStartPt = pt;
-    _lastTouchPt = pt;
-    _touchScrolled = NO;
-    _scrollVelX = 0.0f;
-    _scrollVelY = 0.0f;
-    _session->handlePointerDown(static_cast<float>(pt.x), static_cast<float>(pt.y), 0, static_cast<int>(t.tapCount));
-    const auto *hr = _session->hitTestTopmost(static_cast<float>(pt.x), static_cast<float>(pt.y));
-    if (hr && (hr->tag == "input" || hr->tag == "textarea")) [self becomeFirstResponder];
-    else [self resignFirstResponder];
+    if (!_activeTouch) {
+        _activeTouch = t;
+        CGPoint pt = [t locationInView:self];
+        _touchStartPt = pt;
+        _lastTouchPt = pt;
+        _touchScrolled = NO;
+        _scrollVelX = 0.0f;
+        _scrollVelY = 0.0f;
+        _session->handlePointerDown(static_cast<float>(pt.x), static_cast<float>(pt.y), 0, static_cast<int>(t.tapCount));
+        const auto *hr = _session->hitTestTopmost(static_cast<float>(pt.x), static_cast<float>(pt.y));
+        if (hr && (hr->tag == "input" || hr->tag == "textarea")) [self becomeFirstResponder];
+        else [self resignFirstResponder];
+    }
     meme_host_rerender();
     [self renderFrameNow];
 }
@@ -1293,15 +1341,22 @@ void bindIosNativeHooks() {
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
     if (!_session) return;
-    UITouch *t = (_activeTouch && [touches containsObject:_activeTouch]) ? _activeTouch : [touches anyObject];
-    if (!t) return;
+    for (UITouch *ut in touches) {
+        [self upsertTouchPoint:ut phase:"move"];
+    }
+    UITouch *t = (_activeTouch && [touches containsObject:_activeTouch]) ? _activeTouch : nil;
+    if (!t) {
+        meme_host_rerender();
+        [self renderFrameNow];
+        return;
+    }
     CGPoint pt = [t locationInView:self];
     float dy = static_cast<float>(pt.y - _lastTouchPt.y);
     float dx = static_cast<float>(pt.x - _lastTouchPt.x);
     _lastTouchPt = pt;
     float totalDist = std::hypot(static_cast<float>(pt.x - _touchStartPt.x), static_cast<float>(pt.y - _touchStartPt.y));
     bool scrolled = false;
-    if (totalDist > 6.0f && !_session->interaction.draggingSlider) {
+    if (!_session->input.gameTouchMode && totalDist > 6.0f && !_session->interaction.draggingSlider) {
         _touchScrolled = YES;
         _session->interaction.activeId = 0;
         _session->interaction.activeKey.clear();
@@ -1315,7 +1370,7 @@ void bindIosNativeHooks() {
         }
     }
     bool moved = !_touchScrolled && _session->handlePointerMove(static_cast<float>(pt.x), static_cast<float>(pt.y));
-    if (scrolled || moved) {
+    if (scrolled || moved || _session->input.gameTouchMode) {
         meme_host_rerender();
         [self renderFrameNow];
     }
@@ -1324,31 +1379,48 @@ void bindIosNativeHooks() {
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
     if (!_session) return;
-    UITouch *t = (_activeTouch && [touches containsObject:_activeTouch]) ? _activeTouch : [touches anyObject];
-    if (!t) return;
-    _activeTouch = nil;
-    CGPoint pt = [t locationInView:self];
-    if (_touchScrolled) {
-        _session->handlePointerUp(-9999.0f, -9999.0f, 0);
-        if (std::hypot(_scrollVelX, _scrollVelY) <= 1.2f) {
+    for (UITouch *ut in touches) {
+        [self upsertTouchPoint:ut phase:"up"];
+        [_trackedTouches removeObject:ut];
+    }
+    UITouch *t = (_activeTouch && [touches containsObject:_activeTouch]) ? _activeTouch : nil;
+    if (t) {
+        _activeTouch = nil;
+        CGPoint pt = [t locationInView:self];
+        if (_touchScrolled && !_session->input.gameTouchMode) {
+            _session->handlePointerUp(-9999.0f, -9999.0f, 0);
+            if (std::hypot(_scrollVelX, _scrollVelY) <= 1.2f) {
+                _scrollVelX = 0.0f;
+                _scrollVelY = 0.0f;
+            }
+        } else {
             _scrollVelX = 0.0f;
             _scrollVelY = 0.0f;
+            _session->handlePointerUp(static_cast<float>(pt.x), static_cast<float>(pt.y), 0);
         }
-    } else {
-        _scrollVelX = 0.0f;
-        _scrollVelY = 0.0f;
-        _session->handlePointerUp(static_cast<float>(pt.x), static_cast<float>(pt.y), 0);
+        _touchScrolled = NO;
     }
-    _touchScrolled = NO;
     meme_host_rerender();
     [self renderFrameNow];
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_session) {
+        for (UITouch *ut in touches) {
+            [self upsertTouchPoint:ut phase:"cancel"];
+            [_trackedTouches removeObject:ut];
+        }
+    }
     _scrollVelX = 0.0f;
     _scrollVelY = 0.0f;
     _touchScrolled = YES;
-    [self touchesEnded:touches withEvent:event];
+    if (_activeTouch && [touches containsObject:_activeTouch]) {
+        _activeTouch = nil;
+        if (_session) _session->handlePointerUp(-9999.0f, -9999.0f, 0);
+    }
+    _touchScrolled = NO;
+    meme_host_rerender();
+    [self renderFrameNow];
 }
 
 - (BOOL)stepScrollInertia {

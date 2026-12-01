@@ -4,7 +4,7 @@ LDFLAGS =
 
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
-    LDFLAGS += -framework Cocoa -framework CoreGraphics -framework Metal -framework QuartzCore -framework JavaScriptCore
+    LDFLAGS += -framework Cocoa -framework CoreGraphics -framework Metal -framework QuartzCore -framework JavaScriptCore -framework AudioToolbox -framework GameController
     MM_SRCS = src/ui/NativeDesktopWindow.mm
     MM_OBJS = $(MM_SRCS:.mm=.o)
     QJS_OBJS =

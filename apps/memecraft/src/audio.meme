@@ -1,0 +1,192 @@
+// apps/memecraft/src/audio.meme
+// 100% Procedural 16-bit PCM Sound Effect & Ambient Synthesizer (zero external .wav/.ogg)
+
+import "math";
+import "native";
+
+fn pushSample16(pcm, ampFloat) {
+    let clamped = math.clamp(ampFloat, -1.0, 1.0);
+    let s = math.floor(clamped * 32000.0);
+    pcm.push_u16_le(s & 65535);
+}
+
+fn synthNoiseHitGain(samples, freqStart, freqEnd, decay, noiseMix, gain) {
+    let pcm = bytes(0);
+    pcm.reserve(samples * 2);
+    let phase = 0.0;
+    let seed = 1337;
+    for i in 0..samples {
+        let t = i / samples;
+        let freq = freqStart + (freqEnd - freqStart) * t;
+        phase = phase + (6.283185 * freq / 22050.0);
+        let env = math.exp(-decay * t);
+        seed = ((seed * 1103515245 + 12345) & 2147483647);
+        let rnd = ((seed & 65535) / 32767.5) - 1.0;
+        let tone = math.sin(phase);
+        let sig = (tone * (1.0 - noiseMix) + rnd * noiseMix) * env;
+        pushSample16(pcm, sig * gain);
+    }
+    return native.audio.createPcm(pcm, 22050);
+}
+
+fn synthNoiseHit(samples, freqStart, freqEnd, decay, noiseMix) {
+    return synthNoiseHitGain(samples, freqStart, freqEnd, decay, noiseMix, 0.90);
+}
+
+fn synthChime(samples, f1, f2) {
+    let pcm = bytes(0);
+    pcm.reserve(samples * 2);
+    for i in 0..samples {
+        let t = i / samples;
+        let freq = (t < 0.45) ? f1 : f2;
+        let env = math.exp(-4.0 * t);
+        let sig = (math.sin(6.283185 * freq * i / 22050.0) + 0.25 * math.sin(12.56637 * freq * i / 22050.0)) * env;
+        pushSample16(pcm, sig * 0.78);
+    }
+    return native.audio.createPcm(pcm, 22050);
+}
+
+fn synthMultiCrunch(samples) {
+    let pcm = bytes(0);
+    pcm.reserve(samples * 2);
+    let seed = 4242;
+    for i in 0..samples {
+        let t = i / samples;
+        let burst = math.abs(math.sin(t * 3.14159 * 3.0));
+        let env = math.exp(-3.2 * t) * burst;
+        seed = ((seed * 1103515245 + 12345) & 2147483647);
+        let rnd = ((seed & 65535) / 32767.5) - 1.0;
+        let sig = (rnd * 0.65 + math.sin(6.283185 * 220.0 * i / 22050.0) * 0.35) * env;
+        pushSample16(pcm, sig * 0.88);
+    }
+    return native.audio.createPcm(pcm, 22050);
+}
+
+fn synthExplosion(samples) {
+    let pcm = bytes(0);
+    pcm.reserve(samples * 2);
+    let phase = 0.0;
+    let seed = 9001;
+    for i in 0..samples {
+        let t = i / samples;
+        let freq = 115.0 * (1.0 - t * 0.78);
+        phase = phase + (6.283185 * freq / 22050.0);
+        let env = math.exp(-3.8 * t);
+        seed = ((seed * 1103515245 + 12345) & 2147483647);
+        let rnd = ((seed & 65535) / 32767.5) - 1.0;
+        let sig = (math.sin(phase) * 0.45 + rnd * 0.75) * env;
+        pushSample16(pcm, sig * 0.98);
+    }
+    return native.audio.createPcm(pcm, 22050);
+}
+
+fn synthAmbientNote(freq) {
+    let samples = 22050;
+    let pcm = bytes(0);
+    pcm.reserve(samples * 2);
+    for i in 0..samples {
+        let t = i / samples;
+        let atk = (t < 0.08) ? (t / 0.08) : 1.0;
+        let env = atk * math.exp(-3.2 * t);
+        let p = 6.283185 * freq * i / 22050.0;
+        let sig = (math.sin(p) + 0.24 * math.sin(p * 2.0) + 0.08 * math.sin(p * 3.0)) * 0.48 * env;
+        pushSample16(pcm, sig);
+    }
+    return native.audio.createPcm(pcm, 22050);
+}
+
+fn createAudioBank() {
+    let stepGrass = synthNoiseHitGain(1800, 145.0, 58.0, 8.2, 0.78, 0.90);
+    let stepStone = synthNoiseHitGain(1500, 320.0, 115.0, 10.5, 0.42, 0.92);
+    let stepWood  = synthNoiseHitGain(1700, 225.0, 92.0, 9.2, 0.32, 0.92);
+    let stepSand  = synthNoiseHitGain(2000, 480.0, 155.0, 7.2, 0.92, 0.88);
+    let breakGrass = synthNoiseHitGain(3000, 210.0, 72.0, 6.4, 0.82, 0.95);
+    let breakStone = synthNoiseHitGain(3400, 290.0, 80.0, 5.8, 0.68, 0.96);
+    let breakWood  = synthNoiseHitGain(3000, 240.0, 95.0, 6.6, 0.50, 0.95);
+    let breakSand  = synthNoiseHitGain(3200, 520.0, 140.0, 6.0, 0.94, 0.92);
+    return {
+        "stepGrass": stepGrass,
+        "stepStone": stepStone,
+        "stepWood": stepWood,
+        "stepSand": stepSand,
+        "breakGrass": breakGrass,
+        "breakStone": breakStone,
+        "breakWood": breakWood,
+        "breakSand": breakSand,
+        "step": stepGrass,
+        "breakSfx": breakStone,
+        "place": synthNoiseHitGain(2000, 380.0, 185.0, 9.0, 0.25, 0.92),
+        "splash": synthNoiseHitGain(4200, 620.0, 180.0, 4.8, 0.88, 0.92),
+        "hurt": synthNoiseHitGain(2800, 260.0, 62.0, 5.6, 0.40, 0.96),
+        "craft": synthChime(3600, 523.25, 783.99),
+        "click": synthNoiseHitGain(900, 880.0, 440.0, 14.0, 0.15, 0.88),
+        "pop": synthNoiseHitGain(1400, 320.0, 920.0, 8.5, 0.08, 0.90),
+        "eat": synthMultiCrunch(4400),
+        "chestOpen": synthChime(3200, 196.0, 261.63),
+        "doorToggle": synthNoiseHitGain(2200, 260.0, 120.0, 8.5, 0.35, 0.92),
+        "fuse": synthNoiseHitGain(6600, 900.0, 650.0, 2.2, 0.95, 0.85),
+        "explode": synthExplosion(11025),
+        "muted": jhooth,
+        "lastStepAt": -1.0,
+        "ambTimer": 1.5,
+        "ambIdx": 0,
+        "ambCache": {}
+    };
+}
+
+fn playSfx(bank, name, vol, pitch) {
+    if (bank["muted"]) { return jhooth; }
+    if (!bank.has(name)) { return jhooth; }
+    let sid = bank[name];
+    if (sid > 0) {
+        return native.audio.playPcm(sid, vol, pitch);
+    }
+    return jhooth;
+}
+
+fn playMaterialStep(bank, soundGroup, clockSec, inWater) {
+    if (clockSec - bank["lastStepAt"] < 0.36) { return; }
+    bank["lastStepAt"] = clockSec;
+    if (inWater) {
+        playSfx(bank, "splash", 0.55, 1.0);
+        return;
+    }
+    let key = "stepStone";
+    if (soundGroup == "grass") { key = "stepGrass"; }
+    else if (soundGroup == "wood") { key = "stepWood"; }
+    else if (soundGroup == "sand") { key = "stepSand"; }
+    let p = 0.93 + ((math.floor(clockSec * 100.0) % 14) * 0.01);
+    playSfx(bank, key, 0.55, p);
+}
+
+fn playMaterialBreak(bank, soundGroup) {
+    let key = "breakStone";
+    if (soundGroup == "grass") { key = "breakGrass"; }
+    else if (soundGroup == "wood") { key = "breakWood"; }
+    else if (soundGroup == "sand") { key = "breakSand"; }
+    playSfx(bank, key, 0.85, 0.96);
+}
+
+fn maybePlayStep(bank, clockSec, inWater) {
+    playMaterialStep(bank, "grass", clockSec, inWater);
+}
+
+fn stepAmbientMusic(bank, dt, enabled) {
+    if (!enabled || bank["muted"]) { return; }
+    bank["ambTimer"] = bank["ambTimer"] - dt;
+    if (bank["ambTimer"] > 0.0) { return; }
+
+    let notes = [261.63, 329.63, 392.00, 493.88, 440.00, 329.63, 293.66, 392.00];
+    let idx = bank["ambIdx"] % 8;
+    let k = string(idx);
+    let cache = bank["ambCache"];
+    if (!cache.has(k)) {
+        cache[k] = synthAmbientNote(notes[idx]);
+    }
+    let sid = cache[k];
+    if (sid > 0) {
+        native.audio.playPcm(sid, 0.32, 1.0);
+    }
+    bank["ambIdx"] = (idx + 1) % 8;
+    bank["ambTimer"] = 4.2 + ((idx * 3) % 5) * 0.65;
+}

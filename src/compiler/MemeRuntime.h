@@ -24,6 +24,9 @@
 #include <mutex>
 #include <atomic>
 #include <condition_variable>
+#include <random>
+#include <limits>
+#include <numeric>
 
 #if defined(__APPLE__)
 #include <crt_externs.h>
@@ -114,7 +117,7 @@ struct MemeReturnSignal {
 // 0.1 Call Depth Tracking & Stack Safety
 // ==========================================
 
-#if defined(MEME_NO_DEPTH_GUARD) || defined(NDEBUG)
+#if defined(MEME_NO_DEPTH_GUARD)
 struct MemeCallDepthGuard {
     explicit MemeCallDepthGuard(const char * = nullptr) noexcept {}
     ~MemeCallDepthGuard() noexcept = default;
@@ -223,6 +226,21 @@ struct MemeMapData {
     std::vector<std::string> map_keys;
 };
 
+inline std::string meme_format_float(double v) {
+    if (std::isnan(v)) return "nan";
+    if (std::isinf(v)) return v < 0 ? "-inf" : "inf";
+    std::string s = std::to_string(v);
+    if (s.find('.') != std::string::npos) {
+        while (s.size() > 1 && s.back() == '0') {
+            s.pop_back();
+        }
+        if (s.back() == '.') {
+            s.push_back('0');
+        }
+    }
+    return s;
+}
+
 class MemeValue {
 public:
     enum Type : uint8_t {
@@ -261,6 +279,18 @@ public:
     std::shared_ptr<void> obj_val = nullptr;
     bool opt_res_flag = false;
     mutable std::shared_ptr<MemeValue> inner_val = nullptr;
+    mutable std::shared_ptr<std::vector<std::shared_ptr<MemeValue>>> inner_ring = nullptr;
+    mutable size_t inner_ring_idx = 0;
+    std::shared_ptr<MemeValue> alloc_inner_slot() const {
+        if (!inner_ring) {
+            inner_ring = std::make_shared<std::vector<std::shared_ptr<MemeValue>>>(64);
+        }
+        size_t slot = inner_ring_idx;
+        inner_ring_idx = (inner_ring_idx + 1) & 63;
+        auto p = std::make_shared<MemeValue>();
+        (*inner_ring)[slot] = p;
+        return p;
+    }
     std::shared_ptr<MemeMutex> mtx_val = nullptr;
     std::shared_ptr<MemeThreadHandle> th_val = nullptr;
     std::shared_ptr<MemeSocket> sock_val = nullptr;
@@ -681,9 +711,7 @@ public:
         case TYPE_NALLA: return "nalla";
         case TYPE_INT: return std::to_string(i_val);
         case TYPE_FLOAT: {
-            std::ostringstream ss;
-            ss << f_val;
-            return ss.str();
+            return meme_format_float(f_val);
         }
         case TYPE_BOOL: return b_val ? "han" : "nhi";
         case TYPE_STRING: return s_val;
@@ -778,9 +806,92 @@ public:
         return MemeValue(as_double());
     }
 
-    MemeValue operator~() const {
-        return MemeValue(~as_int());
+    int64_t as_bitwise_int(const char *opName) const {
+        if (type == TYPE_INT) return i_val;
+        if (type == TYPE_BOOL) return b_val ? 1 : 0;
+        throw std::runtime_error(std::string("Bitwise '") + opName + "' sirf integer numbers par chal sakta hai!");
     }
+
+    MemeValue operator~() const {
+        return MemeValue(~as_bitwise_int("~"));
+    }
+
+    MemeValue operator&(const MemeValue &other) const {
+        return MemeValue(as_bitwise_int("&") & other.as_bitwise_int("&"));
+    }
+    template <typename IntT, std::enable_if_t<std::is_integral_v<IntT> && !std::is_same_v<IntT, bool>, int> = 0>
+    MemeValue operator&(IntT v) const {
+        return MemeValue(as_bitwise_int("&") & static_cast<int64_t>(v));
+    }
+
+    MemeValue operator|(const MemeValue &other) const {
+        return MemeValue(as_bitwise_int("|") | other.as_bitwise_int("|"));
+    }
+    template <typename IntT, std::enable_if_t<std::is_integral_v<IntT> && !std::is_same_v<IntT, bool>, int> = 0>
+    MemeValue operator|(IntT v) const {
+        return MemeValue(as_bitwise_int("|") | static_cast<int64_t>(v));
+    }
+
+    MemeValue operator^(const MemeValue &other) const {
+        return MemeValue(as_bitwise_int("^") ^ other.as_bitwise_int("^"));
+    }
+    template <typename IntT, std::enable_if_t<std::is_integral_v<IntT> && !std::is_same_v<IntT, bool>, int> = 0>
+    MemeValue operator^(IntT v) const {
+        return MemeValue(as_bitwise_int("^") ^ static_cast<int64_t>(v));
+    }
+
+    MemeValue operator<<(const MemeValue &other) const {
+        int64_t val = as_bitwise_int("<<");
+        int64_t shift = other.as_bitwise_int("<<");
+        if (shift < 0) throw std::runtime_error("Bitwise '<<' mein negative shift allowed nahi hai!");
+        if (shift >= 64) return MemeValue(static_cast<int64_t>(0));
+        return MemeValue(static_cast<int64_t>(static_cast<uint64_t>(val) << shift));
+    }
+    template <typename IntT, std::enable_if_t<std::is_integral_v<IntT> && !std::is_same_v<IntT, bool>, int> = 0>
+    MemeValue operator<<(IntT v) const {
+        int64_t val = as_bitwise_int("<<");
+        int64_t shift = static_cast<int64_t>(v);
+        if (shift < 0) throw std::runtime_error("Bitwise '<<' mein negative shift allowed nahi hai!");
+        if (shift >= 64) return MemeValue(static_cast<int64_t>(0));
+        return MemeValue(static_cast<int64_t>(static_cast<uint64_t>(val) << shift));
+    }
+
+    MemeValue operator>>(const MemeValue &other) const {
+        int64_t val = as_bitwise_int(">>");
+        int64_t shift = other.as_bitwise_int(">>");
+        if (shift < 0) throw std::runtime_error("Bitwise '>>' mein negative shift allowed nahi hai!");
+        if (shift >= 64) return MemeValue(static_cast<int64_t>(val < 0 ? -1 : 0));
+        return MemeValue(val >> shift);
+    }
+    template <typename IntT, std::enable_if_t<std::is_integral_v<IntT> && !std::is_same_v<IntT, bool>, int> = 0>
+    MemeValue operator>>(IntT v) const {
+        int64_t val = as_bitwise_int(">>");
+        int64_t shift = static_cast<int64_t>(v);
+        if (shift < 0) throw std::runtime_error("Bitwise '>>' mein negative shift allowed nahi hai!");
+        if (shift >= 64) return MemeValue(static_cast<int64_t>(val < 0 ? -1 : 0));
+        return MemeValue(val >> shift);
+    }
+
+    template <typename R>
+    MemeValue &operator+=(const R &rhs) { *this = (*this + rhs); return *this; }
+    template <typename R>
+    MemeValue &operator-=(const R &rhs) { *this = (*this - rhs); return *this; }
+    template <typename R>
+    MemeValue &operator*=(const R &rhs) { *this = (*this * rhs); return *this; }
+    template <typename R>
+    MemeValue &operator/=(const R &rhs) { *this = (*this / rhs); return *this; }
+    template <typename R>
+    MemeValue &operator%=(const R &rhs) { *this = (*this % rhs); return *this; }
+    template <typename R>
+    MemeValue &operator&=(const R &rhs) { *this = (*this & rhs); return *this; }
+    template <typename R>
+    MemeValue &operator|=(const R &rhs) { *this = (*this | rhs); return *this; }
+    template <typename R>
+    MemeValue &operator^=(const R &rhs) { *this = (*this ^ rhs); return *this; }
+    template <typename R>
+    MemeValue &operator<<=(const R &rhs) { *this = (*this << rhs); return *this; }
+    template <typename R>
+    MemeValue &operator>>=(const R &rhs) { *this = (*this >> rhs); return *this; }
 
     MemeValue operator+(const MemeValue &other) const {
         if (type == TYPE_INT && other.type == TYPE_INT) {
@@ -904,6 +1015,12 @@ public:
     bool operator<=(double v) const { return as_double() <= v; }
     bool operator>(double v) const { return as_double() > v; }
     bool operator>=(double v) const { return as_double() >= v; }
+    bool operator==(bool v) const { return is_truthy() == v; }
+    bool operator!=(bool v) const { return is_truthy() != v; }
+    bool operator==(const std::string &v) const { return type == TYPE_STRING && s_val == v; }
+    bool operator!=(const std::string &v) const { return !(*this == v); }
+    bool operator==(const char *v) const { return v != nullptr && type == TYPE_STRING && s_val == v; }
+    bool operator!=(const char *v) const { return !(*this == v); }
 
     bool operator==(const MemeValue &other) const {
         if (type == TYPE_INT && other.type == TYPE_INT) return i_val == other.i_val;
@@ -1040,12 +1157,12 @@ public:
                 throw std::runtime_error("Aukaat ke bahar! Index " + std::to_string(origIdx) + 
                                          " maang rahe ho par bytes length sirf " + std::to_string(sz) + " hai!");
             }
-            inner_val = std::make_shared<MemeValue>();
-            inner_val->type = TYPE_INT;
-            inner_val->i_val = static_cast<int64_t>((*bytes_val)[static_cast<size_t>(index)]);
-            inner_val->ref_buf = bytes_val;
-            inner_val->ref_idx = static_cast<size_t>(index);
-            return *inner_val;
+            auto slot = alloc_inner_slot();
+            slot->type = TYPE_INT;
+            slot->i_val = static_cast<int64_t>((*bytes_val)[static_cast<size_t>(index)]);
+            slot->ref_buf = bytes_val;
+            slot->ref_idx = static_cast<size_t>(index);
+            return *slot;
         }
         if (type == TYPE_STRING) {
             int64_t origIdx = index;
@@ -1055,8 +1172,10 @@ public:
                 throw std::runtime_error("Aukaat ke bahar! Index " + std::to_string(origIdx) + 
                                          " maang rahe ho par string length sirf " + std::to_string(sz) + " hai!");
             }
-            inner_val = std::make_shared<MemeValue>(std::string(1, s_val[static_cast<size_t>(index)]));
-            return *inner_val;
+            auto slot = alloc_inner_slot();
+            slot->type = TYPE_STRING;
+            slot->s_val = std::string(1, s_val[static_cast<size_t>(index)]);
+            return *slot;
         }
         if (type != TYPE_LIST) {
             type = TYPE_LIST;
@@ -1170,29 +1289,41 @@ public:
     }
 
     // Endian Read / Write Methods
+#if defined(__GNUC__) || defined(__clang__)
+    [[noreturn]] __attribute__((noinline)) static void throwBytesTypeErr(const char *msg) {
+        throw std::runtime_error(msg);
+    }
+    [[noreturn]] __attribute__((noinline)) static void throwBytesOobErr(const char *op, int64_t origOffset, int64_t sz) {
+        throw std::runtime_error(std::string("Aukaat ke bahar! ") + op + " offset " + std::to_string(origOffset) +
+                                 " out of bounds (length " + std::to_string(sz) + ")");
+    }
+#else
+    [[noreturn]] static inline void throwBytesTypeErr(const char *msg) {
+        throw std::runtime_error(msg);
+    }
+    [[noreturn]] static inline void throwBytesOobErr(const char *op, int64_t origOffset, int64_t sz) {
+        throw std::runtime_error(std::string("Aukaat ke bahar! ") + op + " offset " + std::to_string(origOffset) +
+                                 " out of bounds (length " + std::to_string(sz) + ")");
+    }
+#endif
+
     int64_t read_u8(int64_t offset) const {
-        if (type != TYPE_BYTES) throw std::runtime_error("read_u8 sirf bytes par kaam karta hai!");
+        if (__builtin_expect(type != TYPE_BYTES, 0)) throwBytesTypeErr("read_u8 sirf bytes par kaam karta hai!");
         int64_t origOffset = offset;
         int64_t sz = bytes_val ? static_cast<int64_t>(bytes_val->size()) : 0;
-        if (offset < 0) offset += sz;
-        if (offset < 0 || offset >= sz) {
-            throw std::runtime_error("Aukaat ke bahar! read_u8 offset " + std::to_string(origOffset) + 
-                                     " out of bounds (length " + std::to_string(sz) + ")");
-        }
+        if (__builtin_expect(offset < 0, 0)) offset += sz;
+        if (__builtin_expect(offset < 0 || offset >= sz, 0)) throwBytesOobErr("read_u8", origOffset, sz);
         return static_cast<int64_t>((*bytes_val)[static_cast<size_t>(offset)]);
     }
     int64_t read_u8(const MemeValue &offset) const { return read_u8(offset.as_int()); }
 
     void write_u8(int64_t offset, int64_t val) const {
-        if (type != TYPE_BYTES) throw std::runtime_error("write_u8 sirf bytes par kaam karta hai!");
-        ensure_bytes();
+        if (__builtin_expect(type != TYPE_BYTES, 0)) throwBytesTypeErr("write_u8 sirf bytes par kaam karta hai!");
+        if (__builtin_expect(!bytes_val, 0)) ensure_bytes();
         int64_t origOffset = offset;
         int64_t sz = static_cast<int64_t>(bytes_val->size());
-        if (offset < 0) offset += sz;
-        if (offset < 0 || offset >= sz) {
-            throw std::runtime_error("Aukaat ke bahar! write_u8 offset " + std::to_string(origOffset) + 
-                                     " out of bounds (length " + std::to_string(sz) + ")");
-        }
+        if (__builtin_expect(offset < 0, 0)) offset += sz;
+        if (__builtin_expect(offset < 0 || offset >= sz, 0)) throwBytesOobErr("write_u8", origOffset, sz);
         (*bytes_val)[static_cast<size_t>(offset)] = static_cast<uint8_t>(val & 0xFF);
     }
     void write_u8(const MemeValue &offset, const MemeValue &val) const { write_u8(offset.as_int(), val.as_int()); }
@@ -1593,6 +1724,125 @@ public:
     void write_i32_le(const MemeValue &offset, const MemeValue &val) const { write_i32_le(offset.as_int(), val.as_int()); }
     void write_i32_le(int64_t offset, const MemeValue &val) const { write_i32_le(offset, val.as_int()); }
     void write_i32_le(const MemeValue &offset, int64_t val) const { write_i32_le(offset.as_int(), val); }
+
+    // FLOAT32 Little-Endian Read/Write & Fast Packing Helpers
+    float read_f32_le(int64_t offset) const {
+        if (type != TYPE_BYTES) throw std::runtime_error("read_f32_le sirf bytes par kaam karta hai!");
+        int64_t origOffset = offset;
+        int64_t sz = bytes_val ? static_cast<int64_t>(bytes_val->size()) : 0;
+        if (offset < 0) offset += sz;
+        if (offset < 0 || offset + 4 > sz) {
+            throw std::runtime_error("Aukaat ke bahar! read_f32_le offset " + std::to_string(origOffset) +
+                                     " out of bounds (length " + std::to_string(sz) + ")");
+        }
+        size_t idx = static_cast<size_t>(offset);
+        uint32_t bits = static_cast<uint32_t>((*bytes_val)[idx]) |
+                       (static_cast<uint32_t>((*bytes_val)[idx + 1]) << 8) |
+                       (static_cast<uint32_t>((*bytes_val)[idx + 2]) << 16) |
+                       (static_cast<uint32_t>((*bytes_val)[idx + 3]) << 24);
+        float f;
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    }
+    float read_f32_le(const MemeValue &offset) const { return read_f32_le(offset.as_int()); }
+
+    void write_f32_le(int64_t offset, double val) const {
+        if (type != TYPE_BYTES) throw std::runtime_error("write_f32_le sirf bytes par kaam karta hai!");
+        ensure_bytes();
+        int64_t origOffset = offset;
+        int64_t sz = static_cast<int64_t>(bytes_val->size());
+        if (offset < 0) offset += sz;
+        if (offset < 0 || offset + 4 > sz) {
+            throw std::runtime_error("Aukaat ke bahar! write_f32_le offset " + std::to_string(origOffset) +
+                                     " out of bounds (length " + std::to_string(sz) + ")");
+        }
+        size_t idx = static_cast<size_t>(offset);
+        float f = static_cast<float>(val);
+        uint32_t bits;
+        std::memcpy(&bits, &f, sizeof(bits));
+        (*bytes_val)[idx]     = static_cast<uint8_t>(bits & 0xFF);
+        (*bytes_val)[idx + 1] = static_cast<uint8_t>((bits >> 8) & 0xFF);
+        (*bytes_val)[idx + 2] = static_cast<uint8_t>((bits >> 16) & 0xFF);
+        (*bytes_val)[idx + 3] = static_cast<uint8_t>((bits >> 24) & 0xFF);
+    }
+    void write_f32_le(const MemeValue &offset, const MemeValue &val) const { write_f32_le(offset.as_int(), val.as_double()); }
+    void write_f32_le(int64_t offset, const MemeValue &val) const { write_f32_le(offset, val.as_double()); }
+    void write_f32_le(const MemeValue &offset, double val) const { write_f32_le(offset.as_int(), val); }
+
+    const MemeValue &push_u16_le(int64_t val) const {
+        if (__builtin_expect(type != TYPE_BYTES, 0)) throwBytesTypeErr("push_u16_le sirf bytes par kaam karta hai!");
+        if (__builtin_expect(!bytes_val, 0)) ensure_bytes();
+        uint16_t u = static_cast<uint16_t>(val);
+        uint8_t buf[2] = {static_cast<uint8_t>(u & 0xFF), static_cast<uint8_t>((u >> 8) & 0xFF)};
+        bytes_val->insert(bytes_val->end(), buf, buf + 2);
+        return *this;
+    }
+    const MemeValue &push_u16_le(const MemeValue &val) const { return push_u16_le(val.as_int()); }
+
+    const MemeValue &push_u32_le(int64_t val) const {
+        if (__builtin_expect(type != TYPE_BYTES, 0)) throwBytesTypeErr("push_u32_le sirf bytes par kaam karta hai!");
+        if (__builtin_expect(!bytes_val, 0)) ensure_bytes();
+        uint32_t u = static_cast<uint32_t>(val);
+        uint8_t buf[4] = {
+            static_cast<uint8_t>(u & 0xFF),
+            static_cast<uint8_t>((u >> 8) & 0xFF),
+            static_cast<uint8_t>((u >> 16) & 0xFF),
+            static_cast<uint8_t>((u >> 24) & 0xFF)
+        };
+        bytes_val->insert(bytes_val->end(), buf, buf + 4);
+        return *this;
+    }
+    const MemeValue &push_u32_le(const MemeValue &val) const { return push_u32_le(val.as_int()); }
+
+    const MemeValue &push_f32_le(double val) const {
+        if (__builtin_expect(type != TYPE_BYTES, 0)) throwBytesTypeErr("push_f32_le sirf bytes par kaam karta hai!");
+        if (__builtin_expect(!bytes_val, 0)) ensure_bytes();
+        float f = static_cast<float>(val);
+        uint32_t bits;
+        std::memcpy(&bits, &f, sizeof(bits));
+        uint8_t buf[4] = {
+            static_cast<uint8_t>(bits & 0xFF),
+            static_cast<uint8_t>((bits >> 8) & 0xFF),
+            static_cast<uint8_t>((bits >> 16) & 0xFF),
+            static_cast<uint8_t>((bits >> 24) & 0xFF)
+        };
+        bytes_val->insert(bytes_val->end(), buf, buf + 4);
+        return *this;
+    }
+    const MemeValue &push_f32_le(const MemeValue &val) const { return push_f32_le(val.as_double()); }
+
+    void reserve(int64_t cap) const {
+        if (type != TYPE_BYTES) throw std::runtime_error("reserve sirf bytes par kaam karta hai!");
+        if (cap < 0) throw std::runtime_error("reserve: negative capacity allowed nahi hai!");
+        ensure_bytes();
+        bytes_val->reserve(static_cast<size_t>(cap));
+    }
+    void reserve(const MemeValue &cap) const { reserve(cap.as_int()); }
+
+    void fill(int64_t byteVal, int64_t start = 0, int64_t end = INT64_MIN) const {
+        if (type != TYPE_BYTES) throw std::runtime_error("fill sirf bytes par kaam karta hai!");
+        ensure_bytes();
+        uint8_t b = static_cast<uint8_t>(byteVal & 0xFF);
+        int64_t sz = static_cast<int64_t>(bytes_val->size());
+        if (start < 0) start += sz;
+        if (start < 0) start = 0;
+        if (start > sz) start = sz;
+        if (end == INT64_MIN) {
+            end = sz;
+        } else {
+            if (end < 0) end += sz;
+            if (end < 0) end = 0;
+            if (end > sz) end = sz;
+        }
+        if (start < end) {
+            std::fill(bytes_val->begin() + start, bytes_val->begin() + end, b);
+        }
+    }
+    void fill(const MemeValue &byteVal) const { fill(byteVal.as_int(), 0, INT64_MIN); }
+    void fill(const MemeValue &byteVal, const MemeValue &start) const { fill(byteVal.as_int(), start.as_int(), INT64_MIN); }
+    void fill(const MemeValue &byteVal, const MemeValue &start, const MemeValue &end) const { fill(byteVal.as_int(), start.as_int(), end.as_int()); }
+    void fill(int64_t byteVal, const MemeValue &start) const { fill(byteVal, start.as_int(), INT64_MIN); }
+    void fill(int64_t byteVal, const MemeValue &start, const MemeValue &end) const { fill(byteVal, start.as_int(), end.as_int()); }
 
     // Hex conversions
     MemeValue to_hex() const {
@@ -2325,6 +2575,10 @@ inline bool operator<(double a, const MemeValue &b) { return b > a; }
 inline bool operator<=(double a, const MemeValue &b) { return b >= a; }
 inline bool operator>(double a, const MemeValue &b) { return b < a; }
 inline bool operator>=(double a, const MemeValue &b) { return b <= a; }
+inline bool operator==(const std::string &a, const MemeValue &b) { return b == a; }
+inline bool operator!=(const std::string &a, const MemeValue &b) { return b != a; }
+inline bool operator==(const char *a, const MemeValue &b) { return b == a; }
+inline bool operator!=(const char *a, const MemeValue &b) { return b != a; }
 
 // Global truthiness helper
 template <typename T>
@@ -2357,6 +2611,17 @@ inline Target meme_cast(Source &&src) {
     }
 }
 
+template <typename IntT, std::enable_if_t<std::is_integral_v<IntT> && !std::is_same_v<IntT, bool>, int> = 0>
+inline MemeValue operator&(IntT a, const MemeValue &b) { return MemeValue(static_cast<int64_t>(a)) & b; }
+template <typename IntT, std::enable_if_t<std::is_integral_v<IntT> && !std::is_same_v<IntT, bool>, int> = 0>
+inline MemeValue operator|(IntT a, const MemeValue &b) { return MemeValue(static_cast<int64_t>(a)) | b; }
+template <typename IntT, std::enable_if_t<std::is_integral_v<IntT> && !std::is_same_v<IntT, bool>, int> = 0>
+inline MemeValue operator^(IntT a, const MemeValue &b) { return MemeValue(static_cast<int64_t>(a)) ^ b; }
+template <typename IntT, std::enable_if_t<std::is_integral_v<IntT> && !std::is_same_v<IntT, bool>, int> = 0>
+inline MemeValue operator<<(IntT a, const MemeValue &b) { return MemeValue(static_cast<int64_t>(a)) << b; }
+template <typename IntT, std::enable_if_t<std::is_integral_v<IntT> && !std::is_same_v<IntT, bool>, int> = 0>
+inline MemeValue operator>>(IntT a, const MemeValue &b) { return MemeValue(static_cast<int64_t>(a)) >> b; }
+
 template <typename T, typename U>
 inline T &meme_assign(T &lhs, U &&rhs) {
     if constexpr (std::is_same_v<T, std::string> && std::is_same_v<std::decay_t<U>, MemeValue>) {
@@ -2368,10 +2633,275 @@ inline T &meme_assign(T &lhs, U &&rhs) {
     } else if constexpr (std::is_floating_point_v<T> && std::is_same_v<std::decay_t<U>, MemeValue>) {
         lhs = static_cast<T>(rhs.as_double());
         return lhs;
+    } else if constexpr (std::is_arithmetic_v<T> && std::is_arithmetic_v<std::decay_t<U>>) {
+        lhs = static_cast<T>(rhs);
+        return lhs;
     } else {
         lhs = std::forward<U>(rhs);
         return lhs;
     }
+}
+
+template <typename T>
+inline int64_t meme_to_bitwise_int(const T &val, const char *opName) {
+    if constexpr (std::is_same_v<std::decay_t<T>, MemeValue>) {
+        return val.as_bitwise_int(opName);
+    } else if constexpr (std::is_same_v<std::decay_t<T>, bool>) {
+        return val ? 1 : 0;
+    } else if constexpr (std::is_integral_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, char>) {
+        return static_cast<int64_t>(val);
+    } else {
+        throw std::runtime_error(std::string("Bitwise '") + opName + "' sirf integer numbers par chal sakta hai!");
+    }
+}
+
+template <typename T>
+inline auto meme_bit_not(const T &a) {
+    if constexpr (std::is_same_v<std::decay_t<T>, MemeValue>) {
+        return MemeValue(~a.as_bitwise_int("~"));
+    } else if constexpr (std::is_same_v<std::decay_t<T>, uint8_t>) {
+        return static_cast<uint8_t>(~a);
+    } else if constexpr (std::is_same_v<std::decay_t<T>, int32_t>) {
+        return static_cast<int32_t>(~a);
+    } else if constexpr (std::is_integral_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, bool> && !std::is_same_v<std::decay_t<T>, char>) {
+        return static_cast<int64_t>(~static_cast<int64_t>(a));
+    } else if constexpr (requires { a->__bnot__(); }) {
+        return a->__bnot__();
+    } else {
+        throw std::runtime_error("Bitwise '~' sirf integer numbers par chal sakta hai!");
+    }
+}
+
+template <typename A, typename B>
+inline auto meme_add(const A &a, const B &b) {
+    using DA = std::decay_t<A>;
+    using DB = std::decay_t<B>;
+    if constexpr (std::is_same_v<DA, uint8_t> && std::is_same_v<DB, uint8_t>) {
+        return static_cast<uint8_t>(a + b);
+    } else {
+        return (a + b);
+    }
+}
+template <typename A, typename B>
+inline auto meme_sub(const A &a, const B &b) {
+    using DA = std::decay_t<A>;
+    using DB = std::decay_t<B>;
+    if constexpr (std::is_same_v<DA, uint8_t> && std::is_same_v<DB, uint8_t>) {
+        return static_cast<uint8_t>(a - b);
+    } else {
+        return (a - b);
+    }
+}
+template <typename A, typename B>
+inline auto meme_mul(const A &a, const B &b) {
+    using DA = std::decay_t<A>;
+    using DB = std::decay_t<B>;
+    if constexpr (std::is_same_v<DA, uint8_t> && std::is_same_v<DB, uint8_t>) {
+        return static_cast<uint8_t>(a * b);
+    } else {
+        return (a * b);
+    }
+}
+template <typename A, typename B>
+inline auto meme_div(const A &a, const B &b) {
+    using DA = std::decay_t<A>;
+    using DB = std::decay_t<B>;
+    if constexpr (std::is_same_v<DA, uint8_t> && std::is_same_v<DB, uint8_t>) {
+        return static_cast<uint8_t>(a / b);
+    } else {
+        return (a / b);
+    }
+}
+template <typename A, typename B>
+inline auto meme_mod(const A &a, const B &b) {
+    using DA = std::decay_t<A>;
+    using DB = std::decay_t<B>;
+    if constexpr (std::is_same_v<DA, uint8_t> && std::is_same_v<DB, uint8_t>) {
+        return static_cast<uint8_t>(a % b);
+    } else {
+        return (a % b);
+    }
+}
+
+template <typename A, typename B>
+inline auto meme_bit_and(const A &a, const B &b) {
+    using DA = std::decay_t<A>;
+    using DB = std::decay_t<B>;
+    if constexpr (requires { a->__band__(b); }) {
+        return a->__band__(b);
+    } else if constexpr (std::is_same_v<DA, MemeValue> || std::is_same_v<DB, MemeValue>) {
+        return MemeValue(meme_to_bitwise_int(a, "&") & meme_to_bitwise_int(b, "&"));
+    } else if constexpr (std::is_same_v<DA, uint8_t> && std::is_same_v<DB, uint8_t>) {
+        return static_cast<uint8_t>(a & b);
+    } else if constexpr ((std::is_same_v<DA, uint8_t> || std::is_same_v<DA, int32_t>) &&
+                         (std::is_same_v<DB, uint8_t> || std::is_same_v<DB, int32_t>)) {
+        return static_cast<int32_t>(static_cast<int32_t>(a) & static_cast<int32_t>(b));
+    } else {
+        return static_cast<int64_t>(meme_to_bitwise_int(a, "&") & meme_to_bitwise_int(b, "&"));
+    }
+}
+
+template <typename A, typename B>
+inline auto meme_bit_or(const A &a, const B &b) {
+    using DA = std::decay_t<A>;
+    using DB = std::decay_t<B>;
+    if constexpr (requires { a->__bor__(b); }) {
+        return a->__bor__(b);
+    } else if constexpr (std::is_same_v<DA, MemeValue> || std::is_same_v<DB, MemeValue>) {
+        return MemeValue(meme_to_bitwise_int(a, "|") | meme_to_bitwise_int(b, "|"));
+    } else if constexpr (std::is_same_v<DA, uint8_t> && std::is_same_v<DB, uint8_t>) {
+        return static_cast<uint8_t>(a | b);
+    } else if constexpr ((std::is_same_v<DA, uint8_t> || std::is_same_v<DA, int32_t>) &&
+                         (std::is_same_v<DB, uint8_t> || std::is_same_v<DB, int32_t>)) {
+        return static_cast<int32_t>(static_cast<int32_t>(a) | static_cast<int32_t>(b));
+    } else {
+        return static_cast<int64_t>(meme_to_bitwise_int(a, "|") | meme_to_bitwise_int(b, "|"));
+    }
+}
+
+template <typename A, typename B>
+inline auto meme_bit_xor(const A &a, const B &b) {
+    using DA = std::decay_t<A>;
+    using DB = std::decay_t<B>;
+    if constexpr (requires { a->__bxor__(b); }) {
+        return a->__bxor__(b);
+    } else if constexpr (std::is_same_v<DA, MemeValue> || std::is_same_v<DB, MemeValue>) {
+        return MemeValue(meme_to_bitwise_int(a, "^") ^ meme_to_bitwise_int(b, "^"));
+    } else if constexpr (std::is_same_v<DA, uint8_t> && std::is_same_v<DB, uint8_t>) {
+        return static_cast<uint8_t>(a ^ b);
+    } else if constexpr ((std::is_same_v<DA, uint8_t> || std::is_same_v<DA, int32_t>) &&
+                         (std::is_same_v<DB, uint8_t> || std::is_same_v<DB, int32_t>)) {
+        return static_cast<int32_t>(static_cast<int32_t>(a) ^ static_cast<int32_t>(b));
+    } else {
+        return static_cast<int64_t>(meme_to_bitwise_int(a, "^") ^ meme_to_bitwise_int(b, "^"));
+    }
+}
+
+template <typename A, typename B>
+inline auto meme_bit_shl(const A &a, const B &b) {
+    using DA = std::decay_t<A>;
+    using DB = std::decay_t<B>;
+    if constexpr (requires { a->__bshl__(b); }) {
+        return a->__bshl__(b);
+    } else {
+        int64_t va = meme_to_bitwise_int(a, "<<");
+        int64_t shift = meme_to_bitwise_int(b, "<<");
+        if (shift < 0) throw std::runtime_error("Bitwise '<<' mein negative shift allowed nahi hai!");
+        if constexpr (std::is_same_v<DA, MemeValue> || std::is_same_v<DB, MemeValue>) {
+            if (shift >= 64) return MemeValue(static_cast<int64_t>(0));
+            return MemeValue(static_cast<int64_t>(static_cast<uint64_t>(va) << shift));
+        } else if constexpr (std::is_same_v<DA, uint8_t> && std::is_same_v<DB, uint8_t>) {
+            if (shift >= 8) return static_cast<uint8_t>(0);
+            return static_cast<uint8_t>((static_cast<unsigned>(a) << shift) & 0xFF);
+        } else if constexpr ((std::is_same_v<DA, uint8_t> || std::is_same_v<DA, int32_t>) &&
+                             (std::is_same_v<DB, uint8_t> || std::is_same_v<DB, int32_t>)) {
+            if (shift >= 32) return static_cast<int32_t>(0);
+            return static_cast<int32_t>(static_cast<uint32_t>(static_cast<int32_t>(a)) << shift);
+        } else {
+            if (shift >= 64) return static_cast<int64_t>(0);
+            return static_cast<int64_t>(static_cast<uint64_t>(va) << shift);
+        }
+    }
+}
+
+template <typename A, typename B>
+inline auto meme_bit_shr(const A &a, const B &b) {
+    using DA = std::decay_t<A>;
+    using DB = std::decay_t<B>;
+    if constexpr (requires { a->__bshr__(b); }) {
+        return a->__bshr__(b);
+    } else {
+        int64_t va = meme_to_bitwise_int(a, ">>");
+        int64_t shift = meme_to_bitwise_int(b, ">>");
+        if (shift < 0) throw std::runtime_error("Bitwise '>>' mein negative shift allowed nahi hai!");
+        if constexpr (std::is_same_v<DA, MemeValue> || std::is_same_v<DB, MemeValue>) {
+            if (shift >= 64) return MemeValue(static_cast<int64_t>(va < 0 ? -1 : 0));
+            return MemeValue(va >> shift);
+        } else if constexpr (std::is_same_v<DA, uint8_t> && std::is_same_v<DB, uint8_t>) {
+            if (shift >= 8) return static_cast<uint8_t>(0);
+            return static_cast<uint8_t>(a >> shift);
+        } else if constexpr ((std::is_same_v<DA, uint8_t> || std::is_same_v<DA, int32_t>) &&
+                             (std::is_same_v<DB, uint8_t> || std::is_same_v<DB, int32_t>)) {
+            int32_t i32 = static_cast<int32_t>(a);
+            if (shift >= 32) return static_cast<int32_t>(i32 < 0 ? -1 : 0);
+            return static_cast<int32_t>(i32 >> shift);
+        } else {
+            if (shift >= 64) return static_cast<int64_t>(va < 0 ? -1 : 0);
+            return static_cast<int64_t>(va >> shift);
+        }
+    }
+}
+
+template <typename L, typename R>
+inline L meme_compound_bit_and(L &lhs, const R &rhs) {
+    meme_assign(lhs, meme_bit_and(lhs, rhs));
+    return lhs;
+}
+template <typename L, typename R>
+inline L meme_compound_bit_or(L &lhs, const R &rhs) {
+    meme_assign(lhs, meme_bit_or(lhs, rhs));
+    return lhs;
+}
+template <typename L, typename R>
+inline L meme_compound_bit_xor(L &lhs, const R &rhs) {
+    meme_assign(lhs, meme_bit_xor(lhs, rhs));
+    return lhs;
+}
+template <typename L, typename R>
+inline L meme_compound_shl(L &lhs, const R &rhs) {
+    meme_assign(lhs, meme_bit_shl(lhs, rhs));
+    return lhs;
+}
+template <typename L, typename R>
+inline L meme_compound_shr(L &lhs, const R &rhs) {
+    meme_assign(lhs, meme_bit_shr(lhs, rhs));
+    return lhs;
+}
+template <typename L, typename R>
+inline L meme_compound_add(L &lhs, const R &rhs) {
+    if constexpr (std::is_same_v<L, std::vector<MemeValue>> && std::is_same_v<std::decay_t<R>, std::vector<MemeValue>>) {
+        lhs.insert(lhs.end(), rhs.begin(), rhs.end());
+        return lhs;
+    } else if constexpr (std::is_same_v<L, std::vector<MemeValue>> && std::is_same_v<std::decay_t<R>, MemeValue>) {
+        if (rhs.type == MemeValue::TYPE_LIST && rhs.list_data) {
+            lhs.insert(lhs.end(), rhs.list_data->begin(), rhs.list_data->end());
+        }
+        return lhs;
+    } else {
+        meme_assign(lhs, lhs + rhs);
+        return lhs;
+    }
+}
+template <typename L, typename R>
+inline L meme_compound_sub(L &lhs, const R &rhs) {
+    meme_assign(lhs, lhs - rhs);
+    return lhs;
+}
+template <typename L, typename R>
+inline L meme_compound_mul(L &lhs, const R &rhs) {
+    meme_assign(lhs, lhs * rhs);
+    return lhs;
+}
+template <typename L, typename R>
+inline L meme_compound_div(L &lhs, const R &rhs) {
+    if constexpr (!std::is_same_v<L, MemeValue> && !std::is_same_v<std::decay_t<R>, MemeValue>) {
+        if (rhs == 0) throw std::runtime_error("Kya coder banega re tu? 0 se divide karke brahmand khatam karega kya!");
+    }
+    meme_assign(lhs, lhs / rhs);
+    return lhs;
+}
+template <typename L, typename R>
+inline L meme_compound_mod(L &lhs, const R &rhs) {
+    if constexpr (std::is_same_v<L, MemeValue> || std::is_same_v<std::decay_t<R>, MemeValue>) {
+        meme_assign(lhs, lhs % rhs);
+    } else if constexpr (std::is_integral_v<L> && std::is_integral_v<std::decay_t<R>>) {
+        int64_t r = static_cast<int64_t>(rhs);
+        if (r == 0) throw std::runtime_error("0 se modulo (%) karne chale ho? Maths teacher ko heart attack aa jayega!");
+        lhs = static_cast<L>(static_cast<int64_t>(lhs) % r);
+    } else {
+        throw std::runtime_error("Modulo (%) sirf integer numbers ke beech hota hai!");
+    }
+    return lhs;
 }
 
 // ==========================================
@@ -2433,7 +2963,7 @@ inline std::string meme_index(const char *s, MemeValue &idx) {
 template <typename T, typename IntT, std::enable_if_t<std::is_integral_v<IntT> && !std::is_same_v<IntT, bool>, int> = 0>
 inline T &meme_index(std::vector<T> &v, IntT rawIdx) {
     int64_t idx = static_cast<int64_t>(rawIdx);
-#if defined(MEME_NO_DEPTH_GUARD) || defined(NDEBUG)
+#if defined(MEME_NO_DEPTH_GUARD)
     if (__builtin_expect(idx < 0, 0)) idx += static_cast<int64_t>(v.size());
     return v[static_cast<size_t>(idx)];
 #else
@@ -2451,7 +2981,7 @@ inline T &meme_index(std::vector<T> &v, IntT rawIdx) {
 template <typename T, typename IntT, std::enable_if_t<std::is_integral_v<IntT> && !std::is_same_v<IntT, bool>, int> = 0>
 inline const T &meme_index(const std::vector<T> &v, IntT rawIdx) {
     int64_t idx = static_cast<int64_t>(rawIdx);
-#if defined(MEME_NO_DEPTH_GUARD) || defined(NDEBUG)
+#if defined(MEME_NO_DEPTH_GUARD)
     if (__builtin_expect(idx < 0, 0)) idx += static_cast<int64_t>(v.size());
     return v[static_cast<size_t>(idx)];
 #else
@@ -2617,6 +3147,10 @@ inline bool meme_has(const M &map, const K &key) {
             return map.count(key.as_int()) > 0;
         } else if constexpr (requires { map.count(key.to_string()); }) {
             return map.count(key.to_string()) > 0;
+        } else if constexpr (requires { const_cast<M &>(map).has(key); }) {
+            return const_cast<M &>(map).has(key);
+        } else if constexpr (requires { const_cast<M &>(map).exists(key); }) {
+            return const_cast<M &>(map).exists(key);
         } else {
             return false;
         }
@@ -2625,8 +3159,10 @@ inline bool meme_has(const M &map, const K &key) {
             return map.contains(key);
         } else if constexpr (requires { map.count(key); }) {
             return map.count(key) > 0;
-        } else if constexpr (requires { map.has(key); }) {
-            return map.has(key);
+        } else if constexpr (requires { const_cast<M &>(map).has(key); }) {
+            return const_cast<M &>(map).has(key);
+        } else if constexpr (requires { const_cast<M &>(map).exists(key); }) {
+            return const_cast<M &>(map).exists(key);
         } else if constexpr (requires { map.find(key); }) {
             return map.find(key) != map.end();
         } else {
@@ -3155,11 +3691,24 @@ struct FileModule {
 
     bool exists(const std::string &path) {
         std::error_code ec;
-        return std::filesystem::exists(path, ec);
+        if (std::filesystem::exists(path, ec)) return true;
+#if defined(__EMSCRIPTEN__)
+        if (::access(path.c_str(), F_OK) == 0) return true;
+        if (FILE *f = std::fopen(path.c_str(), "rb")) {
+            std::fclose(f);
+            return true;
+        }
+#endif
+        return false;
     }
+    bool exists(const char *path) { return path ? exists(std::string(path)) : false; }
     bool exists(const MemeValue &path) { return exists(path.to_string()); }
     bool hai_kya(const std::string &path) { return exists(path); }
+    bool hai_kya(const char *path) { return exists(path); }
     bool hai_kya(const MemeValue &path) { return exists(path); }
+    bool has(const std::string &path) { return exists(path); }
+    bool has(const char *path) { return exists(path); }
+    bool has(const MemeValue &path) { return exists(path); }
 
     MemeStringList lines(const std::string &path) {
         std::ifstream f(path);
@@ -4470,52 +5019,434 @@ struct ItertoolsModule {
     }
 };
 
+struct RandomModule {
+    mutable std::mutex mtx;
+    mutable std::mt19937 gen{std::random_device{}()};
+
+    double random() const {
+        std::lock_guard<std::mutex> lock(mtx);
+        std::uniform_real_distribution<double> dist(0.0, 1.0);
+        return dist(gen);
+    }
+    double tukka() const { return random(); }
+
+    template <typename A, typename B>
+    int64_t randint(const A &a, const B &b) const {
+        int64_t mn = static_cast<int64_t>(a);
+        int64_t mx = static_cast<int64_t>(b);
+        if (mn > mx) std::swap(mn, mx);
+        std::lock_guard<std::mutex> lock(mtx);
+        std::uniform_int_distribution<int64_t> dist(mn, mx);
+        return dist(gen);
+    }
+    template <typename A, typename B>
+    int64_t tukka_num(const A &a, const B &b) const { return randint(a, b); }
+
+    template <typename A, typename B>
+    double uniform(const A &a, const B &b) const {
+        double mn = static_cast<double>(a);
+        double mx = static_cast<double>(b);
+        if (mn > mx) std::swap(mn, mx);
+        std::lock_guard<std::mutex> lock(mtx);
+        std::uniform_real_distribution<double> dist(mn, mx);
+        return dist(gen);
+    }
+
+    std::string choice(const std::string &s) const {
+        if (s.empty()) throw std::runtime_error("choice() cannot pick from an empty string!");
+        std::lock_guard<std::mutex> lock(mtx);
+        std::uniform_int_distribution<size_t> dist(0, s.size() - 1);
+        return std::string(1, s[dist(gen)]);
+    }
+    template <typename T>
+    T choice(const std::vector<T> &v) const {
+        if (v.empty()) throw std::runtime_error("choice() cannot pick from an empty list!");
+        std::lock_guard<std::mutex> lock(mtx);
+        std::uniform_int_distribution<size_t> dist(0, v.size() - 1);
+        return v[dist(gen)];
+    }
+    MemeValue choice(const MemeValue &v) const {
+        if (v.type == MemeValue::TYPE_LIST) {
+            if (!v.list_data || v.list_data->empty()) throw std::runtime_error("choice() cannot pick from an empty list!");
+            std::lock_guard<std::mutex> lock(mtx);
+            std::uniform_int_distribution<size_t> dist(0, v.list_data->size() - 1);
+            return (*v.list_data)[dist(gen)];
+        }
+        if (v.type == MemeValue::TYPE_STRING) {
+            return MemeValue(choice(v.s_val));
+        }
+        throw std::runtime_error("choice() requires a list or string!");
+    }
+    template <typename T>
+    auto chun(const T &seq) const { return choice(seq); }
+
+    template <typename T>
+    std::vector<T> &shuffle(std::vector<T> &v) const {
+        std::lock_guard<std::mutex> lock(mtx);
+        std::shuffle(v.begin(), v.end(), gen);
+        return v;
+    }
+    MemeValue shuffle(const MemeValue &v) const {
+        if (v.type != MemeValue::TYPE_LIST || !v.list_data) {
+            throw std::runtime_error("shuffle() requires a list!");
+        }
+        std::lock_guard<std::mutex> lock(mtx);
+        std::shuffle(v.list_data->begin(), v.list_data->end(), gen);
+        return v;
+    }
+    template <typename T>
+    decltype(auto) phent(T &&v) const { return shuffle(std::forward<T>(v)); }
+
+    template <typename T, typename K>
+    std::vector<T> sample(const std::vector<T> &v, const K &kVal) const {
+        int64_t k = static_cast<int64_t>(kVal);
+        if (k < 0) throw std::runtime_error("sample count cannot be negative!");
+        if (static_cast<size_t>(k) > v.size()) throw std::runtime_error("sample larger than population!");
+        std::vector<T> pool = v;
+        std::lock_guard<std::mutex> lock(mtx);
+        std::shuffle(pool.begin(), pool.end(), gen);
+        pool.resize(static_cast<size_t>(k));
+        return pool;
+    }
+    template <typename K>
+    MemeValue sample(const MemeValue &v, const K &kVal) const {
+        int64_t k = static_cast<int64_t>(kVal);
+        if (k < 0) throw std::runtime_error("sample count cannot be negative!");
+        if (v.type != MemeValue::TYPE_LIST || !v.list_data) {
+            throw std::runtime_error("sample() requires a list!");
+        }
+        if (static_cast<size_t>(k) > v.list_data->size()) throw std::runtime_error("sample larger than population!");
+        auto out = std::make_shared<std::vector<MemeValue>>(*v.list_data);
+        std::lock_guard<std::mutex> lock(mtx);
+        std::shuffle(out->begin(), out->end(), gen);
+        out->resize(static_cast<size_t>(k));
+        return MemeValue(out);
+    }
+    template <typename T, typename K>
+    auto namoona(const T &v, const K &k) const { return sample(v, k); }
+
+    template <typename S>
+    void seed(const S &s) const {
+        uint32_t seedVal = static_cast<uint32_t>(static_cast<uint64_t>(static_cast<int64_t>(s)));
+        std::lock_guard<std::mutex> lock(mtx);
+        gen.seed(seedVal);
+    }
+    template <typename S>
+    void beej(const S &s) const { seed(s); }
+};
+
+inline RandomModule m_random;
+inline RandomModule &tukka = m_random;
+
 struct MathModule {
     double pi = 3.14159265358979323846;
     double e = 2.71828182845904523536;
+    double tau = 6.28318530717958647692;
+    double inf = std::numeric_limits<double>::infinity();
+    double nan = std::numeric_limits<double>::quiet_NaN();
 
-    template <typename T> double sqrt(T x) { return std::sqrt(static_cast<double>(x)); }
-    template <typename T, typename U> double pow(T b, U exp) { return std::pow(static_cast<double>(b), static_cast<double>(exp)); }
-    template <typename T> double exp(T x) { return std::exp(static_cast<double>(x)); }
-    template <typename T> double log(T x) { return std::log(static_cast<double>(x)); }
-    template <typename T, typename U> double log(T x, U base) { return std::log(static_cast<double>(x)) / std::log(static_cast<double>(base)); }
-    template <typename T> double ln(T x) { return std::log(static_cast<double>(x)); }
-    template <typename T> double log2(T x) { return std::log2(static_cast<double>(x)); }
-    template <typename T> double log10(T x) { return std::log10(static_cast<double>(x)); }
-    template <typename T> double sin(T x) { return std::sin(static_cast<double>(x)); }
-    template <typename T> double cos(T x) { return std::cos(static_cast<double>(x)); }
-    template <typename T> double tan(T x) { return std::tan(static_cast<double>(x)); }
-    template <typename T> double sinh(T x) { return std::sinh(static_cast<double>(x)); }
-    template <typename T> double cosh(T x) { return std::cosh(static_cast<double>(x)); }
-    template <typename T> double tanh(T x) { return std::tanh(static_cast<double>(x)); }
-    template <typename T> auto abs(T x) { return std::abs(x); }
-    template <typename T> double floor(T x) { return std::floor(static_cast<double>(x)); }
-    template <typename T> double ceil(T x) { return std::ceil(static_cast<double>(x)); }
+    template <typename T> double sqrt(const T &x) const {
+        double d = static_cast<double>(x);
+        if (d < 0.0) throw std::runtime_error("Negative number ka square root nikaaloge? Math fail ho gaya!");
+        return std::sqrt(d);
+    }
+    template <typename T> double jadd(const T &x) const { return sqrt(x); }
+    template <typename T> double cbrt(const T &x) const { return std::cbrt(static_cast<double>(x)); }
+    template <typename T, typename U> double pow(const T &b, const U &ex) const { return std::pow(static_cast<double>(b), static_cast<double>(ex)); }
+    template <typename T, typename U> double taqat(const T &b, const U &ex) const { return pow(b, ex); }
+    template <typename T> double exp(const T &x) const { return std::exp(static_cast<double>(x)); }
+    template <typename T> double log(const T &x) const {
+        double d = static_cast<double>(x);
+        if (d <= 0.0) throw std::runtime_error("log sirf positive numbers ka nikalta hai!");
+        return std::log(d);
+    }
+    template <typename T, typename U> double log(const T &x, const U &base) const {
+        double d = static_cast<double>(x);
+        double b = static_cast<double>(base);
+        if (d <= 0.0) throw std::runtime_error("log sirf positive numbers ka nikalta hai!");
+        if (b <= 0.0 || b == 1.0) throw std::runtime_error("Invalid log base!");
+        return std::log(d) / std::log(b);
+    }
+    template <typename T> double ln(const T &x) const { return log(x); }
+    template <typename T> double log2(const T &x) const {
+        double d = static_cast<double>(x);
+        if (d <= 0.0) throw std::runtime_error("log2 sirf positive numbers ka nikalta hai!");
+        return std::log2(d);
+    }
+    template <typename T> double log10(const T &x) const {
+        double d = static_cast<double>(x);
+        if (d <= 0.0) throw std::runtime_error("log10 sirf positive numbers ka nikalta hai!");
+        return std::log10(d);
+    }
+    template <typename T> double sin(const T &x) const { return std::sin(static_cast<double>(x)); }
+    template <typename T> double cos(const T &x) const { return std::cos(static_cast<double>(x)); }
+    template <typename T> double tan(const T &x) const { return std::tan(static_cast<double>(x)); }
+    template <typename T> double asin(const T &x) const { return std::asin(static_cast<double>(x)); }
+    template <typename T> double acos(const T &x) const { return std::acos(static_cast<double>(x)); }
+    template <typename T> double atan(const T &x) const { return std::atan(static_cast<double>(x)); }
+    template <typename T, typename U> double atan2(const T &y, const U &x) const { return std::atan2(static_cast<double>(y), static_cast<double>(x)); }
+    template <typename T> double sinh(const T &x) const { return std::sinh(static_cast<double>(x)); }
+    template <typename T> double cosh(const T &x) const { return std::cosh(static_cast<double>(x)); }
+    template <typename T> double tanh(const T &x) const { return std::tanh(static_cast<double>(x)); }
+    template <typename T> double asinh(const T &x) const { return std::asinh(static_cast<double>(x)); }
+    template <typename T> double acosh(const T &x) const { return std::acosh(static_cast<double>(x)); }
+    template <typename T> double atanh(const T &x) const { return std::atanh(static_cast<double>(x)); }
+    template <typename T> double degrees(const T &x) const { return static_cast<double>(x) * (180.0 / 3.14159265358979323846); }
+    template <typename T> double degree_bana(const T &x) const { return degrees(x); }
+    template <typename T> double radians(const T &x) const { return static_cast<double>(x) * (3.14159265358979323846 / 180.0); }
+    template <typename T> double radian_bana(const T &x) const { return radians(x); }
+    template <typename T, typename U> double hypot(const T &a, const U &b) const { return std::hypot(static_cast<double>(a), static_cast<double>(b)); }
 
-    template <typename T> double sqrt_fn(T x) { return sqrt(x); }
-    template <typename T, typename U> double pow_fn(T b, U exp) { return pow(b, exp); }
-    template <typename T> double sin_fn(T x) { return sin(x); }
-    template <typename T> double cos_fn(T x) { return cos(x); }
-    template <typename T> double tan_fn(T x) { return tan(x); }
-    template <typename T> auto abs_fn(T x) { return abs(x); }
-    template <typename T> double floor_fn(T x) { return floor(x); }
-    template <typename T> double ceil_fn(T x) { return ceil(x); }
+    template <typename T> auto abs(const T &x) const {
+        if constexpr (std::is_same_v<std::decay_t<T>, MemeValue>) {
+            if (x.type == MemeValue::TYPE_INT) return MemeValue(std::abs(x.i_val));
+            return MemeValue(std::abs(x.as_double()));
+        } else if constexpr (std::is_same_v<std::decay_t<T>, uint8_t>) {
+            return x;
+        } else {
+            return std::abs(x);
+        }
+    }
+    template <typename T> auto positive(const T &x) const { return abs(x); }
+
+    template <typename T> int64_t round(const T &x) const { return static_cast<int64_t>(std::round(static_cast<double>(x))); }
+    template <typename T, typename D> double round(const T &x, const D &digits) const {
+        double factor = std::pow(10.0, static_cast<int>(static_cast<int64_t>(digits)));
+        return std::round(static_cast<double>(x) * factor) / factor;
+    }
+    template <typename T> int64_t gol(const T &x) const { return round(x); }
+    template <typename T, typename D> double gol(const T &x, const D &digits) const { return round(x, digits); }
+
+    template <typename T> int64_t floor(const T &x) const { return static_cast<int64_t>(std::floor(static_cast<double>(x))); }
+    template <typename T> int64_t niche(const T &x) const { return floor(x); }
+    template <typename T> int64_t ceil(const T &x) const { return static_cast<int64_t>(std::ceil(static_cast<double>(x))); }
+    template <typename T> int64_t upar(const T &x) const { return ceil(x); }
+    template <typename T> int64_t trunc(const T &x) const { return static_cast<int64_t>(std::trunc(static_cast<double>(x))); }
+    template <typename T> int64_t kaat(const T &x) const { return trunc(x); }
+
+    template <typename A, typename B>
+    auto min(const A &a, const B &b) const {
+        using DA = std::decay_t<A>;
+        using DB = std::decay_t<B>;
+        if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> &&
+                      std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+            return std::min(static_cast<int64_t>(a), static_cast<int64_t>(b));
+        } else if constexpr (std::is_same_v<DA, MemeValue> || std::is_same_v<DB, MemeValue>) {
+            MemeValue va(a), vb(b);
+            if (va.type == MemeValue::TYPE_INT && vb.type == MemeValue::TYPE_INT) {
+                return MemeValue(std::min(va.i_val, vb.i_val));
+            }
+            return MemeValue(std::min(va.as_double(), vb.as_double()));
+        } else {
+            return std::min(static_cast<double>(a), static_cast<double>(b));
+        }
+    }
+    template <typename A, typename B> auto halka(const A &a, const B &b) const { return min(a, b); }
+
+    template <typename A, typename B>
+    auto max(const A &a, const B &b) const {
+        using DA = std::decay_t<A>;
+        using DB = std::decay_t<B>;
+        if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> &&
+                      std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+            return std::max(static_cast<int64_t>(a), static_cast<int64_t>(b));
+        } else if constexpr (std::is_same_v<DA, MemeValue> || std::is_same_v<DB, MemeValue>) {
+            MemeValue va(a), vb(b);
+            if (va.type == MemeValue::TYPE_INT && vb.type == MemeValue::TYPE_INT) {
+                return MemeValue(std::max(va.i_val, vb.i_val));
+            }
+            return MemeValue(std::max(va.as_double(), vb.as_double()));
+        } else {
+            return std::max(static_cast<double>(a), static_cast<double>(b));
+        }
+    }
+    template <typename A, typename B> auto bhaari(const A &a, const B &b) const { return max(a, b); }
+
+    template <typename V, typename Lo, typename Hi>
+    auto clamp(const V &v, const Lo &mn, const Hi &mx) const {
+        if constexpr (std::is_same_v<std::decay_t<V>, MemeValue> ||
+                      std::is_same_v<std::decay_t<Lo>, MemeValue> ||
+                      std::is_same_v<std::decay_t<Hi>, MemeValue>) {
+            MemeValue mv(v), mmn(mn), mmx(mx);
+            if (mv.type == MemeValue::TYPE_INT && mmn.type == MemeValue::TYPE_INT && mmx.type == MemeValue::TYPE_INT) {
+                int64_t lo = mmn.i_val, hi = mmx.i_val;
+                if (lo > hi) std::swap(lo, hi);
+                return MemeValue(std::clamp(mv.i_val, lo, hi));
+            }
+            double lo = mmn.as_double(), hi = mmx.as_double();
+            if (lo > hi) std::swap(lo, hi);
+            return MemeValue(std::clamp(mv.as_double(), lo, hi));
+        } else if constexpr (std::is_integral_v<std::decay_t<V>> &&
+                             std::is_integral_v<std::decay_t<Lo>> &&
+                             std::is_integral_v<std::decay_t<Hi>>) {
+            int64_t lo = static_cast<int64_t>(mn), hi = static_cast<int64_t>(mx);
+            if (lo > hi) std::swap(lo, hi);
+            return static_cast<int64_t>(std::clamp(static_cast<int64_t>(v), lo, hi));
+        } else {
+            double lo = static_cast<double>(mn), hi = static_cast<double>(mx);
+            if (lo > hi) std::swap(lo, hi);
+            return std::clamp(static_cast<double>(v), lo, hi);
+        }
+    }
+
+    template <typename A, typename B>
+    int64_t gcd(const A &a, const B &b) const { return std::gcd(static_cast<int64_t>(a), static_cast<int64_t>(b)); }
+    template <typename A, typename B> int64_t mahatam(const A &a, const B &b) const { return gcd(a, b); }
+
+    template <typename A, typename B>
+    int64_t lcm(const A &a, const B &b) const { return std::lcm(static_cast<int64_t>(a), static_cast<int64_t>(b)); }
+    template <typename A, typename B> int64_t laghutam(const A &a, const B &b) const { return lcm(a, b); }
+
+    template <typename N>
+    int64_t factorial(const N &nVal) const {
+        int64_t n = static_cast<int64_t>(nVal);
+        if (n < 0) throw std::runtime_error("Negative number ka factorial nahi hota!");
+        if (n > 20) throw std::runtime_error("Factorial overflow! (n <= 20)");
+        int64_t res = 1;
+        for (int64_t i = 2; i <= n; ++i) res *= i;
+        return res;
+    }
+    template <typename N> int64_t kramgunan(const N &n) const { return factorial(n); }
+
+    template <typename N, typename K>
+    int64_t comb(const N &nVal, const K &kVal) const {
+        int64_t n = static_cast<int64_t>(nVal);
+        int64_t k = static_cast<int64_t>(kVal);
+        if (k < 0 || k > n) return 0;
+        if (k == 0 || k == n) return 1;
+        if (k > n / 2) k = n - k;
+        int64_t res = 1;
+        for (int64_t i = 1; i <= k; ++i) res = res * (n - i + 1) / i;
+        return res;
+    }
+
+    template <typename N, typename K>
+    int64_t perm(const N &nVal, const K &kVal) const {
+        int64_t n = static_cast<int64_t>(nVal);
+        int64_t k = static_cast<int64_t>(kVal);
+        if (k < 0 || k > n) return 0;
+        int64_t res = 1;
+        for (int64_t i = 0; i < k; ++i) res *= (n - i);
+        return res;
+    }
+
+    template <typename T> bool is_nan(const T &x) const { return std::isnan(static_cast<double>(x)); }
+    template <typename T> bool is_inf(const T &x) const { return std::isinf(static_cast<double>(x)); }
+    template <typename T> bool is_finite(const T &x) const { return std::isfinite(static_cast<double>(x)); }
+
+    double dist(const MemeValue &p1, const MemeValue &p2) const {
+        if (p1.type != MemeValue::TYPE_LIST || !p1.list_data ||
+            p2.type != MemeValue::TYPE_LIST || !p2.list_data ||
+            p1.list_data->size() != p2.list_data->size() || p1.list_data->empty()) {
+            throw std::runtime_error("dist requires two lists of equal non-zero dimensions!");
+        }
+        double sum = 0.0;
+        for (size_t i = 0; i < p1.list_data->size(); ++i) {
+            double d = (*p1.list_data)[i].as_double() - (*p2.list_data)[i].as_double();
+            sum += d * d;
+        }
+        return std::sqrt(sum);
+    }
+
+    double tukka() const { return m_random.tukka(); }
+    template <typename A, typename B>
+    int64_t tukka_num(const A &a, const B &b) const { return m_random.tukka_num(a, b); }
+
+    template <typename T> double sqrt_fn(const T &x) const { return sqrt(x); }
+    template <typename T, typename U> double pow_fn(const T &b, const U &ex) const { return pow(b, ex); }
+    template <typename T> double sin_fn(const T &x) const { return sin(x); }
+    template <typename T> double cos_fn(const T &x) const { return cos(x); }
+    template <typename T> double tan_fn(const T &x) const { return tan(x); }
+    template <typename T> auto abs_fn(const T &x) const { return abs(x); }
+    template <typename T> int64_t floor_fn(const T &x) const { return floor(x); }
+    template <typename T> int64_t ceil_fn(const T &x) const { return ceil(x); }
 };
 
 inline SamayModule samay;
 inline ItertoolsModule itertools;
 inline MathModule math;
+inline MathModule &hisab = math;
 
-inline double point_wala(double v) { return v; }
-inline double point_wala(int64_t v) { return static_cast<double>(v); }
+inline MemeValue meme_make_fn(std::function<MemeValue(const std::vector<MemeValue> &)> f) {
+    return MemeValue(std::move(f));
+}
+
+inline MemeValue math_export(const std::string &name) {
+    if (name == "pi") return MemeValue(math.pi);
+    if (name == "e") return MemeValue(math.e);
+    if (name == "tau") return MemeValue(math.tau);
+    if (name == "inf") return MemeValue(math.inf);
+    if (name == "nan") return MemeValue(math.nan);
+    if (name == "abs" || name == "positive") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return a.empty() ? MemeValue(0LL) : math.abs(a[0]); });
+    if (name == "round" || name == "gol") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        if (a.size() > 1) return MemeValue(math.round(a[0], a[1]));
+        return MemeValue(math.round(a.empty() ? MemeValue(0.0) : a[0]));
+    });
+    if (name == "floor" || name == "niche") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.floor(a[0])); });
+    if (name == "ceil" || name == "upar") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.ceil(a[0])); });
+    if (name == "trunc" || name == "kaat") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.trunc(a[0])); });
+    if (name == "sqrt" || name == "jadd") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.sqrt(a[0])); });
+    if (name == "cbrt") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.cbrt(a[0])); });
+    if (name == "pow" || name == "taqat") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.pow(a[0], a[1])); });
+    if (name == "exp") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.exp(a[0])); });
+    if (name == "log" || name == "ln") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return a.size() > 1 ? MemeValue(math.log(a[0], a[1])) : MemeValue(math.log(a[0])); });
+    if (name == "log2") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.log2(a[0])); });
+    if (name == "log10") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.log10(a[0])); });
+    if (name == "sin") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.sin(a[0])); });
+    if (name == "cos") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.cos(a[0])); });
+    if (name == "tan") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.tan(a[0])); });
+    if (name == "asin") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.asin(a[0])); });
+    if (name == "acos") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.acos(a[0])); });
+    if (name == "atan") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.atan(a[0])); });
+    if (name == "atan2") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.atan2(a[0], a[1])); });
+    if (name == "sinh") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.sinh(a[0])); });
+    if (name == "cosh") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.cosh(a[0])); });
+    if (name == "tanh") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.tanh(a[0])); });
+    if (name == "asinh") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.asinh(a[0])); });
+    if (name == "acosh") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.acosh(a[0])); });
+    if (name == "atanh") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.atanh(a[0])); });
+    if (name == "degrees" || name == "degree_bana") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.degrees(a[0])); });
+    if (name == "radians" || name == "radian_bana") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.radians(a[0])); });
+    if (name == "hypot") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.hypot(a[0], a[1])); });
+    if (name == "dist") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.dist(a[0], a[1])); });
+    if (name == "min" || name == "halka") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return math.min(a[0], a[1]); });
+    if (name == "max" || name == "bhaari") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return math.max(a[0], a[1]); });
+    if (name == "clamp") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.clamp(a[0], a[1], a[2])); });
+    if (name == "gcd" || name == "mahatam") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.gcd(a[0], a[1])); });
+    if (name == "lcm" || name == "laghutam") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.lcm(a[0], a[1])); });
+    if (name == "factorial" || name == "kramgunan") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.factorial(a[0])); });
+    if (name == "comb") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.comb(a[0], a[1])); });
+    if (name == "perm") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.perm(a[0], a[1])); });
+    if (name == "is_nan") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.is_nan(a[0])); });
+    if (name == "is_inf") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.is_inf(a[0])); });
+    if (name == "is_finite") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.is_finite(a[0])); });
+    if (name == "tukka") return meme_make_fn([](const std::vector<MemeValue> &) -> MemeValue { return MemeValue(math.tukka()); });
+    if (name == "tukka_num") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(math.tukka_num(a[0], a[1])); });
+    return MemeValue();
+}
+
+inline MemeValue random_export(const std::string &name) {
+    if (name == "random" || name == "tukka") return meme_make_fn([](const std::vector<MemeValue> &) -> MemeValue { return MemeValue(m_random.random()); });
+    if (name == "randint" || name == "tukka_num") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(m_random.randint(a[0], a[1])); });
+    if (name == "uniform") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return MemeValue(m_random.uniform(a[0], a[1])); });
+    if (name == "choice" || name == "chun") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return m_random.choice(a[0]); });
+    if (name == "shuffle" || name == "phent") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return m_random.shuffle(a[0]); });
+    if (name == "sample" || name == "namoona") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { return m_random.sample(a[0], a[1]); });
+    if (name == "seed" || name == "beej") return meme_make_fn([](const std::vector<MemeValue> &a) -> MemeValue { m_random.seed(a[0]); return MemeValue(); });
+    return MemeValue();
+}
+
+template <typename T, std::enable_if_t<std::is_arithmetic_v<std::decay_t<T>>, int> = 0>
+inline double point_wala(T v) { return static_cast<double>(v); }
 inline double point_wala(const std::string &s) {
     try { return std::stod(s); } catch (...) { return 0.0; }
 }
 inline double point_wala(const MemeValue &v) { return v.as_double(); }
 
-inline std::string point_wala(double v, int precision) {
+template <typename T, std::enable_if_t<std::is_arithmetic_v<std::decay_t<T>>, int> = 0>
+inline std::string point_wala(T v, int precision) {
     std::ostringstream ss;
-    ss << std::fixed << std::setprecision(precision) << v;
+    ss << std::fixed << std::setprecision(precision) << static_cast<double>(v);
     return ss.str();
 }
 
@@ -4523,12 +5454,43 @@ inline std::string point_wala(const MemeValue &v, int precision) {
     return point_wala(v.as_double(), precision);
 }
 
-inline int64_t bina_point(double v) { return static_cast<int64_t>(v); }
-inline int64_t bina_point(int64_t v) { return v; }
+template <typename T, std::enable_if_t<std::is_arithmetic_v<std::decay_t<T>>, int> = 0>
+inline int64_t bina_point(T v) { return static_cast<int64_t>(v); }
 inline int64_t bina_point(const std::string &s) {
     try { return std::stoll(s); } catch (...) { return 0; }
 }
 inline int64_t bina_point(const MemeValue &v) { return v.as_int(); }
+
+// Typed numeric conversion builtins
+template <typename T, std::enable_if_t<std::is_arithmetic_v<std::decay_t<T>>, int> = 0>
+inline uint8_t byte(T v) { return static_cast<uint8_t>(static_cast<int64_t>(v) & 0xFF); }
+inline uint8_t byte(const std::string &s) { return static_cast<uint8_t>(std::stoll(s) & 0xFF); }
+inline uint8_t byte(const MemeValue &v) { return static_cast<uint8_t>(v.as_int() & 0xFF); }
+template <typename T> inline uint8_t chota_ank(const T &v) { return byte(v); }
+template <typename T> inline uint8_t u8(const T &v) { return byte(v); }
+
+template <typename T, std::enable_if_t<std::is_arithmetic_v<std::decay_t<T>>, int> = 0>
+inline int32_t int32(T v) { return static_cast<int32_t>(v); }
+inline int32_t int32(const std::string &s) { return static_cast<int32_t>(std::stoll(s)); }
+inline int32_t int32(const MemeValue &v) { return static_cast<int32_t>(v.as_int()); }
+template <typename T> inline int32_t ank32(const T &v) { return int32(v); }
+template <typename T> inline int32_t i32(const T &v) { return int32(v); }
+
+template <typename T, std::enable_if_t<std::is_arithmetic_v<std::decay_t<T>>, int> = 0>
+inline float float32(T v) { return static_cast<float>(v); }
+inline float float32(const std::string &s) { return std::stof(s); }
+inline float float32(const MemeValue &v) { return static_cast<float>(v.as_double()); }
+template <typename T> inline float f32(const T &v) { return float32(v); }
+
+template <typename T> inline int64_t ank(const T &v) { return bina_point(v); }
+template <typename T> inline int64_t sankhya(const T &v) { return bina_point(v); }
+template <typename T> inline int64_t m_int(const T &v) { return bina_point(v); }
+template <typename T> inline int64_t m_long(const T &v) { return bina_point(v); }
+template <typename T> inline int64_t bada_ank(const T &v) { return bina_point(v); }
+template <typename T> inline double point(const T &v) { return point_wala(v); }
+template <typename T> inline double dashamlav(const T &v) { return point_wala(v); }
+template <typename T> inline double m_double(const T &v) { return point_wala(v); }
+template <typename T> inline float m_float(const T &v) { return float32(v); }
 
 template <typename T>
 inline auto nakal(const T &x) {
@@ -4889,6 +5851,10 @@ inline std::string meme_to_string_fmt(const T &val) {
             ss << static_cast<const void*>(val);
             return ss.str();
         }
+    } else if constexpr (std::is_same_v<std::decay_t<T>, uint8_t> || std::is_same_v<std::decay_t<T>, int8_t>) {
+        return std::to_string(static_cast<int>(val));
+    } else if constexpr (std::is_floating_point_v<std::decay_t<T>>) {
+        return meme_format_float(static_cast<double>(val));
     } else {
         std::ostringstream ss;
         ss << val;
@@ -4916,6 +5882,10 @@ inline std::string meme_to_string_print(const T &val) {
             ss << static_cast<const void*>(val);
             return ss.str();
         }
+    } else if constexpr (std::is_same_v<std::decay_t<T>, uint8_t> || std::is_same_v<std::decay_t<T>, int8_t>) {
+        return std::to_string(static_cast<int>(val));
+    } else if constexpr (std::is_floating_point_v<std::decay_t<T>>) {
+        return meme_format_float(static_cast<double>(val));
     } else {
         std::ostringstream ss;
         ss << val;
@@ -4967,15 +5937,11 @@ struct MemeBytesConstructor {
     MemeValue operator()() const {
         return MemeValue(std::vector<uint8_t>{});
     }
-    MemeValue operator()(int64_t size) const {
-        if (size < 0) size = 0;
-        return MemeValue(std::vector<uint8_t>(static_cast<size_t>(size), 0));
-    }
-    MemeValue operator()(int size) const {
-        return (*this)(static_cast<int64_t>(size));
-    }
-    MemeValue operator()(size_t size) const {
-        return (*this)(static_cast<int64_t>(size));
+    template <typename T, std::enable_if_t<std::is_integral_v<std::decay_t<T>> && !std::is_same_v<std::decay_t<T>, bool>, int> = 0>
+    MemeValue operator()(T size) const {
+        int64_t sz = static_cast<int64_t>(size);
+        if (sz < 0) sz = 0;
+        return MemeValue(std::vector<uint8_t>(static_cast<size_t>(sz), 0));
     }
     MemeValue operator()(const std::vector<MemeValue> &list) const {
         std::vector<uint8_t> data;
@@ -5029,39 +5995,36 @@ inline MemeBytesConstructor bytes;
 inline MemeBytesConstructor kaccha_data;
 inline MemeBytesConstructor bytearray;
 
-inline MemeValue band(int64_t a, int64_t b) { return MemeValue(a & b); }
-inline MemeValue band(const MemeValue &a, const MemeValue &b) { return MemeValue(a.as_int() & b.as_int()); }
-inline MemeValue band(int64_t a, const MemeValue &b) { return MemeValue(a & b.as_int()); }
-inline MemeValue band(const MemeValue &a, int64_t b) { return MemeValue(a.as_int() & b); }
+template <typename T>
+inline int64_t meme_builtin_bit_int(const T &val) {
+    if constexpr (std::is_same_v<std::decay_t<T>, MemeValue>) {
+        return val.as_int();
+    } else {
+        return static_cast<int64_t>(val);
+    }
+}
 
-inline MemeValue bor(int64_t a, int64_t b) { return MemeValue(a | b); }
-inline MemeValue bor(const MemeValue &a, const MemeValue &b) { return MemeValue(a.as_int() | b.as_int()); }
-inline MemeValue bor(int64_t a, const MemeValue &b) { return MemeValue(a | b.as_int()); }
-inline MemeValue bor(const MemeValue &a, int64_t b) { return MemeValue(a.as_int() | b); }
-
-inline MemeValue bxor(int64_t a, int64_t b) { return MemeValue(a ^ b); }
-inline MemeValue bxor(const MemeValue &a, const MemeValue &b) { return MemeValue(a.as_int() ^ b.as_int()); }
-inline MemeValue bxor(int64_t a, const MemeValue &b) { return MemeValue(a ^ b.as_int()); }
-inline MemeValue bxor(const MemeValue &a, int64_t b) { return MemeValue(a.as_int() ^ b); }
-
-inline MemeValue bnot(int64_t a) { return MemeValue(~a); }
-inline MemeValue bnot(const MemeValue &a) { return MemeValue(~a.as_int()); }
-
-inline MemeValue bshl(int64_t a, int64_t n) {
+template <typename A, typename B>
+inline MemeValue band(const A &a, const B &b) { return MemeValue(meme_builtin_bit_int(a) & meme_builtin_bit_int(b)); }
+template <typename A, typename B>
+inline MemeValue bor(const A &a, const B &b) { return MemeValue(meme_builtin_bit_int(a) | meme_builtin_bit_int(b)); }
+template <typename A, typename B>
+inline MemeValue bxor(const A &a, const B &b) { return MemeValue(meme_builtin_bit_int(a) ^ meme_builtin_bit_int(b)); }
+template <typename A>
+inline MemeValue bnot(const A &a) { return MemeValue(~meme_builtin_bit_int(a)); }
+template <typename A, typename B>
+inline MemeValue bshl(const A &a, const B &b) {
+    int64_t n = meme_builtin_bit_int(b);
     if (n < 0 || n >= 64) return MemeValue(static_cast<int64_t>(0));
-    return MemeValue(static_cast<int64_t>(static_cast<uint64_t>(a) << n));
+    return MemeValue(static_cast<int64_t>(static_cast<uint64_t>(meme_builtin_bit_int(a)) << n));
 }
-inline MemeValue bshl(const MemeValue &a, const MemeValue &n) { return bshl(a.as_int(), n.as_int()); }
-inline MemeValue bshl(int64_t a, const MemeValue &n) { return bshl(a, n.as_int()); }
-inline MemeValue bshl(const MemeValue &a, int64_t n) { return bshl(a.as_int(), n); }
-
-inline MemeValue bshr(int64_t a, int64_t n) {
-    if (n < 0 || n >= 64) return MemeValue(static_cast<int64_t>(a < 0 ? -1 : 0));
-    return MemeValue(a >> n);
+template <typename A, typename B>
+inline MemeValue bshr(const A &a, const B &b) {
+    int64_t va = meme_builtin_bit_int(a);
+    int64_t n = meme_builtin_bit_int(b);
+    if (n < 0 || n >= 64) return MemeValue(static_cast<int64_t>(va < 0 ? -1 : 0));
+    return MemeValue(va >> n);
 }
-inline MemeValue bshr(const MemeValue &a, const MemeValue &n) { return bshr(a.as_int(), n.as_int()); }
-inline MemeValue bshr(int64_t a, const MemeValue &n) { return bshr(a, n.as_int()); }
-inline MemeValue bshr(const MemeValue &a, int64_t n) { return bshr(a.as_int(), n); }
 
 inline MemeValue from_hex(const std::string &s) { return MemeValue::from_hex(s); }
 inline MemeValue from_hex(const MemeValue &s) { return MemeValue::from_hex(s); }
@@ -5084,10 +6047,18 @@ inline std::string kya_hai(const T &val) {
         case MemeValue::TYPE_OBJECT: return "object";
         }
         return "nalla";
-    } else if constexpr (std::is_same_v<std::decay_t<T>, int64_t> || std::is_same_v<std::decay_t<T>, int>) {
+    } else if constexpr (std::is_same_v<std::decay_t<T>, uint8_t>) {
+        return "byte";
+    } else if constexpr (std::is_same_v<std::decay_t<T>, int32_t>) {
+        return "int32";
+    } else if constexpr (std::is_same_v<std::decay_t<T>, int64_t> || std::is_same_v<std::decay_t<T>, long long>) {
         return "int";
-    } else if constexpr (std::is_same_v<std::decay_t<T>, double> || std::is_same_v<std::decay_t<T>, float>) {
+    } else if constexpr (std::is_same_v<std::decay_t<T>, float>) {
+        return "float32";
+    } else if constexpr (std::is_same_v<std::decay_t<T>, double>) {
         return "float";
+    } else if constexpr (std::is_same_v<std::decay_t<T>, char>) {
+        return "char";
     } else if constexpr (std::is_same_v<std::decay_t<T>, bool>) {
         return "bool";
     } else if constexpr (std::is_same_v<std::decay_t<T>, std::string>) {
@@ -5500,6 +6471,66 @@ inline MemeValue meme_call_method(MemeValue &obj, const std::string &method, std
         }
         if (method == "length" || method == "lambai" || method == "size") {
             return MemeValue(static_cast<int64_t>(obj.s_val.size()));
+        }
+    }
+
+    if (obj.type == MemeValue::TYPE_BYTES) {
+        if (method == "length" || method == "size" || method == "lambai" || method == "lambaai" || method == "count") {
+            return MemeValue(static_cast<int64_t>(obj.size()));
+        }
+        if (method == "to_string" || method == "string" || method == "decode" || method == "padh") {
+            return MemeValue(obj.to_string());
+        }
+        if (method == "to_hex" || method == "hex") return obj.to_hex();
+        if (method == "kaat" || method == "slice" || method == "substring") {
+            int64_t s = args.empty() ? 0 : args[0].as_int();
+            int64_t e = (args.size() > 1) ? args[1].as_int() : INT64_MIN;
+            return obj.slice(s, e);
+        }
+        if (method == "jod" || method == "push" || method == "append") {
+            if (!args.empty()) obj.push(args[0]);
+            return obj;
+        }
+        if (method == "clear" || method == "saaf") {
+            obj.clear();
+            return MemeValue();
+        }
+        if (method == "hai_kya" || method == "has" || method == "contains") {
+            return MemeValue(!args.empty() && obj.has(args[0]));
+        }
+        if (method == "read_u8" && !args.empty()) return MemeValue(obj.read_u8(args[0]));
+        if (method == "write_u8" && args.size() >= 2) { obj.write_u8(args[0], args[1]); return MemeValue(); }
+        if (method == "read_u16_be" && !args.empty()) return MemeValue(obj.read_u16_be(args[0]));
+        if (method == "read_u16_le" && !args.empty()) return MemeValue(obj.read_u16_le(args[0]));
+        if (method == "write_u16_be" && args.size() >= 2) { obj.write_u16_be(args[0], args[1]); return MemeValue(); }
+        if (method == "write_u16_le" && args.size() >= 2) { obj.write_u16_le(args[0], args[1]); return MemeValue(); }
+        if (method == "read_u32_be" && !args.empty()) return MemeValue(obj.read_u32_be(args[0]));
+        if (method == "read_u32_le" && !args.empty()) return MemeValue(obj.read_u32_le(args[0]));
+        if (method == "write_u32_be" && args.size() >= 2) { obj.write_u32_be(args[0], args[1]); return MemeValue(); }
+        if (method == "write_u32_le" && args.size() >= 2) { obj.write_u32_le(args[0], args[1]); return MemeValue(); }
+        if (method == "read_u64_be" && !args.empty()) return MemeValue(obj.read_u64_be(args[0]));
+        if (method == "read_u64_le" && !args.empty()) return MemeValue(obj.read_u64_le(args[0]));
+        if (method == "write_u64_be" && args.size() >= 2) { obj.write_u64_be(args[0], args[1]); return MemeValue(); }
+        if (method == "write_u64_le" && args.size() >= 2) { obj.write_u64_le(args[0], args[1]); return MemeValue(); }
+        if (method == "read_i32_be" && !args.empty()) return MemeValue(obj.read_i32_be(args[0]));
+        if (method == "read_i32_le" && !args.empty()) return MemeValue(obj.read_i32_le(args[0]));
+        if (method == "write_i32_be" && args.size() >= 2) { obj.write_i32_be(args[0], args[1]); return MemeValue(); }
+        if (method == "write_i32_le" && args.size() >= 2) { obj.write_i32_le(args[0], args[1]); return MemeValue(); }
+        if (method == "read_f64_be" && !args.empty()) return MemeValue(obj.read_f64_be(args[0]));
+        if (method == "read_f64_le" && !args.empty()) return MemeValue(obj.read_f64_le(args[0]));
+        if (method == "write_f64_be" && args.size() >= 2) { obj.write_f64_be(args[0], args[1]); return MemeValue(); }
+        if (method == "write_f64_le" && args.size() >= 2) { obj.write_f64_le(args[0], args[1]); return MemeValue(); }
+        if (method == "read_f32_le" && !args.empty()) return MemeValue(static_cast<double>(obj.read_f32_le(args[0])));
+        if (method == "write_f32_le" && args.size() >= 2) { obj.write_f32_le(args[0], args[1]); return MemeValue(); }
+        if (method == "push_u16_le" && !args.empty()) { obj.push_u16_le(args[0]); return obj; }
+        if (method == "push_u32_le" && !args.empty()) { obj.push_u32_le(args[0]); return obj; }
+        if (method == "push_f32_le" && !args.empty()) { obj.push_f32_le(args[0]); return obj; }
+        if (method == "reserve" && !args.empty()) { obj.reserve(args[0]); return MemeValue(); }
+        if (method == "fill" && !args.empty()) {
+            if (args.size() >= 3) obj.fill(args[0], args[1], args[2]);
+            else if (args.size() == 2) obj.fill(args[0], args[1]);
+            else obj.fill(args[0]);
+            return MemeValue();
         }
     }
 
@@ -6078,7 +7109,21 @@ inline MemeValue build_native_module() {
             return MemeValue(MemeNative::speak(a.empty() ? "" : a[0].to_string(), rate));
         })},
         {"stopSpeaking", meme_fn([](const std::vector<MemeValue> &) { return MemeValue(MemeNative::stopSpeaking()); })},
-        {"playSound", meme_fn([](const std::vector<MemeValue> &a) { return MemeValue(a.empty() ? false : MemeNative::playSound(a[0].to_string())); })}
+        {"playSound", meme_fn([](const std::vector<MemeValue> &a) { return MemeValue(a.empty() ? false : MemeNative::playSound(a[0].to_string())); })},
+        {"createPcm", meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+            if (a.size() < 2 || a[0].type != MemeValue::TYPE_BYTES || !a[0].bytes_val) {
+                return MemeValue(static_cast<int64_t>(-1));
+            }
+            int sr = static_cast<int>(a[1].as_int());
+            return MemeValue(static_cast<int64_t>(MemeNative::createPcm(*a[0].bytes_val, sr)));
+        })},
+        {"playPcm", meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+            if (a.empty()) return MemeValue(false);
+            int sid = static_cast<int>(a[0].as_int());
+            double vol = a.size() > 1 ? a[1].as_double() : 1.0;
+            double pitch = a.size() > 2 ? a[2].as_double() : 1.0;
+            return MemeValue(MemeNative::playPcm(sid, vol, pitch));
+        })}
     });
 
     MemeValue locationMod = make_map({
@@ -6129,6 +7174,10 @@ inline MemeValue build_native_module() {
         {"hideKeyboard", meme_fn([](const std::vector<MemeValue> &) { return MemeValue(MemeNative::hideKeyboard()); })}
     });
 
+    MemeValue appSubMod = make_map({
+        {"syncStorage", meme_fn([](const std::vector<MemeValue> &) { return MemeValue(MemeNative::syncStorage()); })}
+    });
+
     return make_map({
         {"clipboard", clipboardMod},
         {"dialog", dialogMod},
@@ -6146,6 +7195,7 @@ inline MemeValue build_native_module() {
         {"biometrics", biometricsMod},
         {"biometric", biometricsMod},
         {"audio", audioMod},
+        {"app", appSubMod},
         {"camera", cameraMod},
         {"location", locationMod},
         {"sensors", sensorsMod},
@@ -6185,6 +7235,7 @@ inline MemeValue build_app_module() {
         {"notify", meme_index(meme_index(native, "notify"), "send")},
         {"khol", openFn},
         {"open", openFn},
+        {"syncStorage", meme_fn([](const std::vector<MemeValue> &) { return MemeValue(MemeNative::syncStorage()); })},
         {"open_url", openFn},
         {"openUrl", openFn},
         {"share", meme_index(native, "share")},

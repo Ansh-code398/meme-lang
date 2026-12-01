@@ -56,7 +56,8 @@ static void printUsage(const char *prog)
     std::cout << "  " << prog << " test [dir]                Run test runner on *_test.meme files\n";
     std::cout << "  " << prog << " build [file]              Build project via tapri.json or compile script\n";
     std::cout << "  " << prog << " compile <file> [-o bin]   Ahead-Of-Time (AOT) compile to native machine binary\n";
-    std::cout << "  " << prog << " package <file> --target=.. Package multi-platform app (mac|win|deb|rpm|apk|ipa|ipk|web|all)\n";
+    std::cout << "  " << prog << " package <file> --target=.. Package multi-platform app (mac|win|deb|rpm|apk|ipa|ipk|web|all) [--install]\n";
+    std::cout << "  " << prog << " install <file|dir>        Build app for current host OS and install Desktop/App shortcut\n";
     std::cout << "  " << prog << " --native <file> [args]    Compile and run immediately at 100% native CPU speed\n";
     std::cout << "  " << prog << " pakao <file> ...          Alias for compile (Cook/bake to native binary)\n";
     std::cout << "  " << prog << " lsp | --lsp              Launch Language Server Protocol (LSP) daemon\n";
@@ -2312,7 +2313,7 @@ static void handlePackage(int argc, char *argv[])
 {
     if (argc < 3)
     {
-        std::cout << formatRichText("[peela]Usage:[/] ./meme package <file.meme> [--target=mac|win|deb|rpm|ipk|apk|ipa|web|all] [-o outdir] [--icon path] [--name name] [--id bundleId] [--version v] [--scheme uri] [-v]\n");
+        std::cout << formatRichText("[peela]Usage:[/] ./meme package <file.meme> [--target=mac|win|deb|rpm|ipk|apk|ipa|web|all] [-o outdir] [--icon path] [--name name] [--id bundleId] [--version v] [--scheme uri] [--install] [-v]\n");
         return;
     }
     std::string file = "";
@@ -2392,6 +2393,10 @@ static void handlePackage(int argc, char *argv[])
         {
             pkgCfg.webRenderer = argv[++i];
         }
+        else if (a == "--install")
+        {
+            pkgCfg.installShortcut = true;
+        }
         else if (a == "-v" || a == "--verbose")
         {
             verbose = true;
@@ -2416,6 +2421,112 @@ static void handlePackage(int argc, char *argv[])
         std::exit(1);
     }
     std::cout << formatRichText("[hara bold]✔ Package ready:[/] [bold]" + pr.outputPath + "[/] (" + std::to_string(static_cast<int>(pr.elapsedMs)) + "ms)\n");
+    for (const auto &art : pr.artifacts)
+    {
+        std::cout << "   -> " << art << "\n";
+    }
+}
+
+static void handleInstall(int argc, char *argv[])
+{
+    if (argc < 3)
+    {
+        std::cout << formatRichText("[peela]Usage:[/] ./meme install <file.meme|dir> [-o outdir] [--icon path] [--name name] [--id bundleId] [--version v] [--scheme uri] [-v]\n");
+        return;
+    }
+    std::string targetArg = "";
+    std::string outDir = "";
+    bool verbose = false;
+    MemePackager::PackageConfig pkgCfg;
+    pkgCfg.installShortcut = true;
+
+    for (int i = 2; i < argc; ++i)
+    {
+        std::string a = argv[i];
+        if ((a == "-o" || a == "--output" || a == "--out") && i + 1 < argc) outDir = argv[++i];
+        else if (a.rfind("--out=", 0) == 0) outDir = a.substr(6);
+        else if (a.rfind("--output=", 0) == 0) outDir = a.substr(9);
+        else if (a.rfind("--icon=", 0) == 0) pkgCfg.iconPath = a.substr(7);
+        else if (a == "--icon" && i + 1 < argc) pkgCfg.iconPath = argv[++i];
+        else if (a.rfind("--name=", 0) == 0) pkgCfg.displayName = a.substr(7);
+        else if (a == "--name" && i + 1 < argc) pkgCfg.displayName = argv[++i];
+        else if (a.rfind("--id=", 0) == 0) pkgCfg.bundleId = a.substr(5);
+        else if (a == "--id" && i + 1 < argc) pkgCfg.bundleId = argv[++i];
+        else if (a.rfind("--version=", 0) == 0) pkgCfg.version = a.substr(10);
+        else if (a == "--version" && i + 1 < argc) pkgCfg.version = argv[++i];
+        else if (a.rfind("--scheme=", 0) == 0) pkgCfg.urlScheme = a.substr(9);
+        else if (a == "--scheme" && i + 1 < argc) pkgCfg.urlScheme = argv[++i];
+        else if (a == "-v" || a == "--verbose") verbose = true;
+        else if (!a.empty() && a[0] != '-' && targetArg.empty()) targetArg = a;
+    }
+
+    if (targetArg.empty())
+    {
+        std::cerr << formatRichText("[laal]❌ App file ya directory path daalo: ./meme install <file.meme|dir>[/]\n");
+        std::exit(1);
+    }
+
+    std::filesystem::path resolved(targetArg);
+    std::error_code ec;
+    if (std::filesystem::is_directory(resolved, ec))
+    {
+        std::filesystem::path foundEntry;
+        std::filesystem::path tapriPath = resolved / "tapri.json";
+        if (std::filesystem::exists(tapriPath, ec))
+        {
+            std::ifstream tf(tapriPath);
+            std::ostringstream ss;
+            if (tf.is_open()) ss << tf.rdbuf();
+            std::string txt = ss.str();
+            std::string entryStr = MemePackager::detail::extractJsonStrField(txt, "entry");
+            if (entryStr.empty()) entryStr = MemePackager::detail::extractJsonStrField(txt, "main");
+            if (!entryStr.empty() && std::filesystem::exists(resolved / entryStr, ec))
+            {
+                foundEntry = resolved / entryStr;
+            }
+        }
+        if (foundEntry.empty() && std::filesystem::exists(resolved / "src" / "main.meme", ec))
+            foundEntry = resolved / "src" / "main.meme";
+        else if (foundEntry.empty() && std::filesystem::exists(resolved / "main.meme", ec))
+            foundEntry = resolved / "main.meme";
+        else if (foundEntry.empty() && std::filesystem::exists(resolved / "index.meme", ec))
+            foundEntry = resolved / "index.meme";
+
+        if (foundEntry.empty())
+        {
+            std::cerr << formatRichText("[laal]❌ Directory '" + targetArg + "' mein entry .meme file nahi mili![/]\n");
+            std::exit(1);
+        }
+        if (outDir.empty())
+        {
+            std::string projSlug = MemePackager::detail::sanitizePkgName(resolved.filename().string());
+            outDir = (std::filesystem::path("dist") / projSlug).string();
+        }
+        resolved = foundEntry;
+    }
+    else if (outDir.empty())
+    {
+        outDir = "dist";
+    }
+
+#if defined(__APPLE__)
+    std::string hostTarget = "mac";
+#elif defined(_WIN32)
+    std::string hostTarget = "win";
+#elif defined(__linux__) && !defined(__ANDROID__)
+    std::string hostTarget = "deb";
+#else
+    std::string hostTarget = "mac";
+#endif
+
+    std::cout << formatRichText("[asmani bold]🚀 Installing " + resolved.string() + " (host=" + hostTarget + ") -> " + outDir + "...[/]\n");
+    MemePackager::PackageResult pr = MemePackager::packageForTarget(resolved.string(), hostTarget, outDir, verbose, pkgCfg);
+    if (!pr.success)
+    {
+        std::cerr << formatRichText("[laal bold]❌ Install failed:\n" + pr.error + "[/]\n");
+        std::exit(1);
+    }
+    std::cout << formatRichText("[hara bold]✔ Installed app & desktop shortcut:[/] [bold]" + pr.outputPath + "[/] (" + std::to_string(static_cast<int>(pr.elapsedMs)) + "ms)\n");
     for (const auto &art : pr.artifacts)
     {
         std::cout << "   -> " << art << "\n";
@@ -2726,6 +2837,11 @@ int main(int argc, char *argv[])
         else if (arg1 == "package" || arg1 == "bandh")
         {
             handlePackage(argc, argv);
+            return 0;
+        }
+        else if (arg1 == "install")
+        {
+            handleInstall(argc, argv);
             return 0;
         }
         else if (arg1 == "lsp" || arg1 == "--lsp")

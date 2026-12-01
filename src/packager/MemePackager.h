@@ -21,6 +21,12 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <unistd.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
 
 namespace MemePackager {
 
@@ -36,6 +42,7 @@ struct PackageConfig {
     std::string bgColor = "#020617";
     std::string categories = "Utility;";
     std::string webRenderer;
+    bool installShortcut = false;
     std::vector<MemeWebDom::FontFaceConfig> fonts;
     MemePermissions::PlatformPermissionsConfig permissions;
 };
@@ -52,14 +59,41 @@ struct PackageResult {
 namespace detail {
 
 inline std::filesystem::path findRepoRoot() {
-    std::filesystem::path p = std::filesystem::current_path();
-    for (int i = 0; i < 6; ++i) {
-        if (std::filesystem::exists(p / "src" / "compiler" / "MemeRuntime.h")) {
-            return p;
+    auto walkUp = [](std::filesystem::path start) -> std::filesystem::path {
+        std::error_code ec;
+        for (int i = 0; i < 8; ++i) {
+            if (!start.empty() && std::filesystem::exists(start / "src" / "compiler" / "MemeRuntime.h", ec)) {
+                return std::filesystem::weakly_canonical(start, ec);
+            }
+            if (!start.has_parent_path() || start == start.parent_path()) break;
+            start = start.parent_path();
         }
-        if (!p.has_parent_path() || p == p.parent_path()) break;
-        p = p.parent_path();
+        return {};
+    };
+    if (auto hit = walkUp(std::filesystem::current_path()); !hit.empty()) return hit;
+    if (const char *mh = std::getenv("MEME_HOME")) {
+        if (auto hit = walkUp(std::filesystem::path(mh)); !hit.empty()) return hit;
     }
+#if defined(__APPLE__)
+    uint32_t sz = 0;
+    _NSGetExecutablePath(nullptr, &sz);
+    if (sz > 0) {
+        std::string buf(sz, '\0');
+        if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
+            std::error_code ec;
+            auto exePath = std::filesystem::weakly_canonical(std::filesystem::path(buf.c_str()), ec);
+            if (auto hit = walkUp(exePath.parent_path()); !hit.empty()) return hit;
+        }
+    }
+#elif defined(__linux__)
+    char buf[4096] = {};
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        std::error_code ec;
+        auto exePath = std::filesystem::weakly_canonical(std::filesystem::path(std::string(buf, static_cast<size_t>(n))), ec);
+        if (auto hit = walkUp(exePath.parent_path()); !hit.empty()) return hit;
+    }
+#endif
     return std::filesystem::current_path();
 }
 
@@ -216,15 +250,15 @@ inline bool buildLinuxElf(const std::filesystem::path &repoRoot, const std::file
                     (repoRoot / "src" / "types" / "TypeChecker.cpp").string() + "\"";
     }
     std::string extraQjs = (usesJsBridge || usesEval)
-        ? quickJsObjectFlags(repoRoot, "\"" + zig + "\" cc -target x86_64-linux-musl", "linux_x64")
+        ? quickJsObjectFlags(repoRoot, "\"" + zig + "\" cc -target x86_64-linux-gnu", "linux_x64_gnu")
         : "";
     std::string cmd = "\"" + zig + "\" c++ -std=c++20 -O3 -DNDEBUG -DMEME_NO_DEPTH_GUARD "
-                      "-target x86_64-linux-musl -I\"" + repoRoot.string() + "\" "
+                      "-target x86_64-linux-gnu -I\"" + repoRoot.string() + "\" "
                       "\"" + cppPath.string() + "\"" + extraEval + extraQjs + " -ldl -lpthread -lm -o \"" + elfOut.string() + "\"";
     if (verbose) std::cout << "[package] " << cmd << "\n";
     std::string out;
     if (execCmd(cmd, out) != 0) {
-        errOut = "Linux x86_64-musl compilation failed:\n" + out;
+        errOut = "Linux x86_64-gnu compilation failed:\n" + out;
         return false;
     }
     return std::filesystem::exists(elfOut);
@@ -543,6 +577,7 @@ inline PackageConfig mergeTapriConfig(const std::filesystem::path &srcPath, cons
     if (!overrides.bgColor.empty() && overrides.bgColor != "#020617") cfg.bgColor = overrides.bgColor;
     if (!overrides.categories.empty() && overrides.categories != "Utility;") cfg.categories = overrides.categories;
     if (!overrides.webRenderer.empty()) cfg.webRenderer = overrides.webRenderer;
+    if (overrides.installShortcut) cfg.installShortcut = true;
     if (!overrides.fonts.empty()) cfg.fonts = overrides.fonts;
     if (overrides.permissions.hasPermissionsBlock) cfg.permissions = overrides.permissions;
     return cfg;
@@ -574,7 +609,7 @@ inline PackageResult packageForTarget(
     std::string stem = absSrc.stem().string();
     std::string pkgName = detail::sanitizePkgName(stem);
     std::string appName = detail::toAppName(stem);
-    if (stem == "App" && absSrc.has_parent_path()) {
+    if ((stem == "App" || stem == "app" || stem == "main" || stem == "index") && absSrc.has_parent_path()) {
         auto parentName = absSrc.parent_path().filename().string();
         if (parentName == "src" && absSrc.parent_path().has_parent_path()) {
             parentName = absSrc.parent_path().parent_path().filename().string();
@@ -590,6 +625,8 @@ inline PackageResult packageForTarget(
     if (!cliConfig.displayName.empty()) {
         appName = cliConfig.displayName;
         pkgName = detail::sanitizePkgName(cliConfig.displayName);
+    } else if (!cfg.displayName.empty()) {
+        appName = cfg.displayName;
     }
     if (cfg.bundleId.empty()) cfg.bundleId = "dev.memelang." + pkgName;
     if (cfg.version.empty()) cfg.version = "1.0.0";
@@ -735,7 +772,7 @@ inline PackageResult packageForTarget(
         if (usesUi) cmd += "-x objective-c++ ";
         cmd += "\"" + cppPath.string() + "\"" + evalFlags + " ";
         if (usesUi) {
-            cmd += "-framework Cocoa -framework CoreGraphics -framework Metal -framework QuartzCore ";
+            cmd += "-framework Cocoa -framework CoreGraphics -framework Metal -framework QuartzCore -framework AudioToolbox -framework GameController ";
             if (hasDeclaredCap("notifications")) cmd += "-framework UserNotifications ";
         }
         if (usesJsBridge) cmd += "-framework JavaScriptCore ";
@@ -809,7 +846,77 @@ inline PackageResult packageForTarget(
         if (detail::execCmd("codesign --force --sign - --entitlements \"" + entitlementsPath.string() + "\" \"" + appBundle.string() + "\"", signOut) != 0) {
             detail::execCmd("codesign --force --sign - \"" + appBundle.string() + "\"", signOut);
         }
-        return finishOk(appBundle.string(), {appBundle.string(), binPath.string(), icnsPath.string()});
+
+        std::filesystem::path shortcutCmdPath = outBase / "Install Desktop Shortcut.command";
+        {
+            std::ostringstream sc;
+            sc << "#!/bin/bash\n"
+               << "set -e\n"
+               << "DIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n"
+               << "APP_NAME=\"" << appName << ".app\"\n"
+               << "DISPLAY_NAME=\"" << displayTitle << ".app\"\n"
+               << "APP_SRC=\"$DIR/$APP_NAME\"\n"
+               << "if [ ! -d \"$APP_SRC\" ]; then\n"
+               << "  echo \"Error: $APP_SRC not found\"\n"
+               << "  exit 1\n"
+               << "fi\n"
+               << "APPS_DIR=\"/Applications\"\n"
+               << "if [ ! -w \"$APPS_DIR\" ]; then\n"
+               << "  APPS_DIR=\"$HOME/Applications\"\n"
+               << "  mkdir -p \"$APPS_DIR\"\n"
+               << "fi\n"
+               << "DEST_APP=\"$APPS_DIR/$APP_NAME\"\n"
+               << "rm -rf \"$DEST_APP\"\n"
+               << "cp -R \"$APP_SRC\" \"$DEST_APP\"\n"
+               << "mkdir -p \"$HOME/Desktop\"\n"
+               << "DESKTOP_LINK=\"$HOME/Desktop/$DISPLAY_NAME\"\n"
+               << "rm -rf \"$DESKTOP_LINK\"\n"
+               << "osascript -e \"tell application \\\"Finder\\\" to make alias file to POSIX file \\\"$DEST_APP\\\" at POSIX file \\\"$HOME/Desktop\\\" with properties {name:\\\"$DISPLAY_NAME\\\"}\" >/dev/null 2>&1 || ln -sfn \"$DEST_APP\" \"$DESKTOP_LINK\"\n"
+               << "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"$DEST_APP\" >/dev/null 2>&1 || true\n"
+               << "echo \"Installed $DEST_APP and Desktop shortcut at $DESKTOP_LINK\"\n";
+            detail::writeFileText(shortcutCmdPath, sc.str());
+            std::error_code ec;
+            std::filesystem::permissions(shortcutCmdPath,
+                std::filesystem::perms::owner_all |
+                std::filesystem::perms::group_read | std::filesystem::perms::group_exec |
+                std::filesystem::perms::others_read | std::filesystem::perms::others_exec,
+                std::filesystem::perm_options::replace, ec);
+        }
+
+        std::vector<std::string> macArts = {
+            appBundle.string(), binPath.string(), icnsPath.string(), shortcutCmdPath.string()
+        };
+#if defined(__APPLE__)
+        if (cfg.installShortcut) {
+            std::error_code ec;
+            std::filesystem::path homeDir = std::getenv("HOME") ? std::filesystem::path(std::getenv("HOME")) : std::filesystem::path("/tmp");
+            std::filesystem::path appsDir;
+            if (const char *envApps = std::getenv("MEME_APPS_DIR")) {
+                appsDir = std::filesystem::path(envApps);
+            } else if (access("/Applications", W_OK) == 0) {
+                appsDir = std::filesystem::path("/Applications");
+            } else {
+                appsDir = homeDir / "Applications";
+            }
+            std::filesystem::create_directories(appsDir, ec);
+            std::filesystem::path destApp = appsDir / (appName + ".app");
+            std::filesystem::remove_all(destApp, ec);
+            std::filesystem::copy(appBundle, destApp,
+                std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing | std::filesystem::copy_options::copy_symlinks, ec);
+            if (!ec) {
+                std::filesystem::path desktopDir = homeDir / "Desktop";
+                std::filesystem::create_directories(desktopDir, ec);
+                std::filesystem::path desktopLink = desktopDir / (displayTitle + ".app");
+                std::filesystem::remove_all(desktopLink, ec);
+                std::filesystem::create_symlink(destApp, desktopLink, ec);
+                std::string lsOut;
+                detail::execCmd("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f \"" + destApp.string() + "\"", lsOut);
+                macArts.push_back(destApp.string());
+                if (!ec) macArts.push_back(desktopLink.string());
+            }
+        }
+#endif
+        return finishOk(appBundle.string(), macArts);
     }
 
     if (target == "win" || target == "windows") {
@@ -823,7 +930,7 @@ inline PackageResult packageForTarget(
         detail::writeFileBytes(icoPath, buildIcoFromRgba(baseIcon));
 
         std::string extraResArg;
-        std::string rcTool = detail::findInPathOrPaths("llvm-rc", {"/opt/homebrew/opt/llvm/bin/llvm-rc", "/usr/local/opt/llvm/bin/llvm-rc"});
+        std::string rcTool = detail::findInPathOrPaths("llvm-rc", {"/opt/homebrew/opt/llvm@22/bin/llvm-rc", "/usr/local/opt/llvm@22/bin/llvm-rc", "/opt/homebrew/opt/llvm/bin/llvm-rc", "/usr/local/opt/llvm/bin/llvm-rc"});
         if (rcTool.empty()) rcTool = detail::findInPathOrPaths("x86_64-w64-mingw32-windres", {"/opt/homebrew/bin/x86_64-w64-mingw32-windres"});
         if (!rcTool.empty()) {
             std::filesystem::path rcFile = workDir / (pkgName + ".rc");
@@ -859,7 +966,7 @@ inline PackageResult packageForTarget(
             : "";
         std::string cmd = "\"" + zig + "\" c++ -std=c++20 -O3 -DNDEBUG -DMEME_NO_DEPTH_GUARD "
                           "-target x86_64-windows-gnu -I\"" + repoRoot.string() + "\" "
-                          "\"" + cppPath.string() + "\"" + evalFlagsNoLang + winQjs + extraResArg + " -luser32 -lgdi32 -ld2d1 -ldwrite -lws2_32 -lole32 "
+                          "\"" + cppPath.string() + "\"" + evalFlagsNoLang + winQjs + extraResArg + " -luser32 -lgdi32 -ld2d1 -ldwrite -lws2_32 -lole32 -lwinmm "
                           "-o \"" + exePath.string() + "\"";
         if (verbose) std::cout << "[package:win] " << cmd << "\n";
         std::string out;
@@ -867,7 +974,70 @@ inline PackageResult packageForTarget(
             res.error = "Windows PE32+ build failed:\n" + out;
             return res;
         }
-        return finishOk(exePath.string(), {exePath.string(), icoPath.string()});
+
+        auto escapeVbs = [](const std::string &s) {
+            std::string r;
+            for (char c : s) {
+                if (c == '"') r += "\"\"";
+                else if (c != '\r' && c != '\n') r.push_back(c);
+            }
+            return r;
+        };
+        auto escapePs1 = [](const std::string &s) {
+            std::string r;
+            for (char c : s) {
+                if (c == '\'') r += "''";
+                else if (c != '\r' && c != '\n') r.push_back(c);
+            }
+            return r;
+        };
+        std::filesystem::path vbsPath = outBase / "Create Desktop Shortcut.vbs";
+        {
+            std::ostringstream vbs;
+            vbs << "Set fso = CreateObject(\"Scripting.FileSystemObject\")\r\n"
+                << "Set shell = CreateObject(\"WScript.Shell\")\r\n"
+                << "dir = fso.GetParentFolderName(WScript.ScriptFullName)\r\n"
+                << "exePath = dir & \"\\" << pkgName << ".exe\"\r\n"
+                << "icoPath = dir & \"\\" << pkgName << ".ico\"\r\n"
+                << "Sub MakeShortcut(linkPath)\r\n"
+                << "  Set sc = shell.CreateShortcut(linkPath)\r\n"
+                << "  sc.TargetPath = exePath\r\n"
+                << "  sc.WorkingDirectory = dir\r\n"
+                << "  sc.IconLocation = icoPath & \",0\"\r\n"
+                << "  sc.Description = \"" << escapeVbs(cfg.description) << "\"\r\n"
+                << "  sc.Save\r\n"
+                << "End Sub\r\n"
+                << "MakeShortcut shell.SpecialFolders(\"Desktop\") & \"\\" << escapeVbs(displayTitle) << ".lnk\"\r\n"
+                << "MakeShortcut shell.SpecialFolders(\"Programs\") & \"\\" << escapeVbs(displayTitle) << ".lnk\"\r\n";
+            detail::writeFileText(vbsPath, vbs.str());
+        }
+        std::filesystem::path ps1Path = outBase / "Create Desktop Shortcut.ps1";
+        {
+            std::ostringstream ps1;
+            ps1 << "$ErrorActionPreference = 'Stop'\r\n"
+                << "$Dir = Split-Path -Parent $MyInvocation.MyCommand.Path\r\n"
+                << "$ExePath = Join-Path $Dir '" << pkgName << ".exe'\r\n"
+                << "$IcoPath = Join-Path $Dir '" << pkgName << ".ico'\r\n"
+                << "$Wsh = New-Object -ComObject WScript.Shell\r\n"
+                << "foreach ($Folder in @($Wsh.SpecialFolders('Desktop'), $Wsh.SpecialFolders('Programs'))) {\r\n"
+                << "    if ($Folder -and (Test-Path $Folder)) {\r\n"
+                << "        $Sc = $Wsh.CreateShortcut((Join-Path $Folder '" << escapePs1(displayTitle) << ".lnk'))\r\n"
+                << "        $Sc.TargetPath = $ExePath\r\n"
+                << "        $Sc.WorkingDirectory = $Dir\r\n"
+                << "        $Sc.IconLocation = \"$IcoPath,0\"\r\n"
+                << "        $Sc.Description = '" << escapePs1(cfg.description) << "'\r\n"
+                << "        $Sc.Save()\r\n"
+                << "    }\r\n"
+                << "}\r\n";
+            detail::writeFileText(ps1Path, ps1.str());
+        }
+#if defined(_WIN32)
+        if (cfg.installShortcut) {
+            std::string vout;
+            detail::execCmd("wscript //B //Nologo \"" + vbsPath.string() + "\"", vout);
+        }
+#endif
+        return finishOk(exePath.string(), {exePath.string(), icoPath.string(), vbsPath.string(), ps1Path.string()});
     }
 
     auto makeLinuxDesktop = [&]() {
@@ -938,7 +1108,59 @@ inline PackageResult packageForTarget(
         });
         std::filesystem::path debPath = outBase / (pkgName + "_" + cfg.version + "_amd64.deb");
         detail::writeFileBytes(debPath, arBytes);
-        return finishOk(debPath.string(), {debPath.string()});
+        std::filesystem::path desktopOutPath = outBase / (pkgName + ".desktop");
+        detail::writeFileText(desktopOutPath, desktop);
+        {
+            std::error_code ec;
+            std::filesystem::permissions(desktopOutPath,
+                std::filesystem::perms::owner_all |
+                std::filesystem::perms::group_read | std::filesystem::perms::group_exec |
+                std::filesystem::perms::others_read | std::filesystem::perms::others_exec,
+                std::filesystem::perm_options::replace, ec);
+        }
+        std::vector<std::string> debArts = {debPath.string(), desktopOutPath.string()};
+#if defined(__linux__) && !defined(__ANDROID__)
+        if (cfg.installShortcut) {
+            std::error_code ec;
+            std::filesystem::path homeDir = std::getenv("HOME") ? std::filesystem::path(std::getenv("HOME")) : std::filesystem::path("/tmp");
+            std::filesystem::path binDir = homeDir / ".local" / "bin";
+            std::filesystem::path appDir = homeDir / ".local" / "share" / "applications";
+            std::filesystem::path iconDir = homeDir / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps";
+            std::filesystem::path desktopDir = homeDir / "Desktop";
+            std::filesystem::create_directories(binDir, ec);
+            std::filesystem::create_directories(appDir, ec);
+            std::filesystem::create_directories(iconDir, ec);
+            std::filesystem::create_directories(desktopDir, ec);
+            std::filesystem::path installedBin = binDir / pkgName;
+            detail::writeFileBytes(installedBin, elfBytes);
+            std::filesystem::permissions(installedBin,
+                std::filesystem::perms::owner_all |
+                std::filesystem::perms::group_read | std::filesystem::perms::group_exec |
+                std::filesystem::perms::others_read | std::filesystem::perms::others_exec,
+                std::filesystem::perm_options::replace, ec);
+            detail::writeFileBytes(iconDir / (pkgName + ".png"), icon256);
+            std::string localDesktop = "[Desktop Entry]\nType=Application\nName=" + displayTitle +
+                                       "\nComment=" + cfg.description +
+                                       "\nExec=" + installedBin.string() +
+                                       "\nIcon=" + pkgName +
+                                       "\nTerminal=false\nCategories=" + cfg.categories +
+                                       "\nStartupWMClass=" + pkgName + "\n";
+            if (!schemeClean.empty()) localDesktop += "MimeType=x-scheme-handler/" + schemeClean + ";\n";
+            std::filesystem::path appDesktop = appDir / (pkgName + ".desktop");
+            std::filesystem::path userDesktop = desktopDir / (pkgName + ".desktop");
+            detail::writeFileText(appDesktop, localDesktop);
+            detail::writeFileText(userDesktop, localDesktop);
+            std::filesystem::permissions(userDesktop,
+                std::filesystem::perms::owner_all |
+                std::filesystem::perms::group_read | std::filesystem::perms::group_exec |
+                std::filesystem::perms::others_read | std::filesystem::perms::others_exec,
+                std::filesystem::perm_options::replace, ec);
+            debArts.push_back(installedBin.string());
+            debArts.push_back(appDesktop.string());
+            debArts.push_back(userDesktop.string());
+        }
+#endif
+        return finishOk(debPath.string(), debArts);
     }
 
     if (target == "rpm") {
@@ -962,7 +1184,9 @@ inline PackageResult packageForTarget(
         auto rpmBytes = buildRpmPackage(pkgName, cfg.version, "1", "x86_64", cfg.description, files);
         std::filesystem::path rpmPath = outBase / (pkgName + "-" + cfg.version + "-1.x86_64.rpm");
         detail::writeFileBytes(rpmPath, rpmBytes);
-        return finishOk(rpmPath.string(), {rpmPath.string()});
+        std::filesystem::path desktopOutPath = outBase / (pkgName + ".desktop");
+        detail::writeFileText(desktopOutPath, desktop);
+        return finishOk(rpmPath.string(), {rpmPath.string(), desktopOutPath.string()});
     }
 
     if (target == "ipk") {
@@ -1001,7 +1225,9 @@ inline PackageResult packageForTarget(
         }));
         std::filesystem::path ipkPath = outBase / (pkgName + "_" + cfg.version + "_x86_64.ipk");
         detail::writeFileBytes(ipkPath, ipkBytes);
-        return finishOk(ipkPath.string(), {ipkPath.string()});
+        std::filesystem::path desktopOutPath = outBase / (pkgName + ".desktop");
+        detail::writeFileText(desktopOutPath, desktop);
+        return finishOk(ipkPath.string(), {ipkPath.string(), desktopOutPath.string()});
     }
 
     if (target == "apk") {
@@ -1041,8 +1267,8 @@ inline PackageResult packageForTarget(
                 ? detail::quickJsObjectFlags(repoRoot, "\"" + cCompiler.string() + "\" -fPIC", "android_" + abi)
                 : "";
             std::string cmd = "\"" + cc.string() + "\" -std=c++20 -O3 -DNDEBUG -DMEME_NO_DEPTH_GUARD -DMEME_HOST_PROVIDES_MAIN "
-                              "-shared -fPIC -I\"" + repoRoot.string() + "\" \"" + cppPath.string() + "\"" + evalFlagsNoLang + androidQjs + " "
-                              "\"" + hostCpp.string() + "\" -landroid -llog -lEGL -lGLESv2 -o \"" + soOut.string() + "\"";
+                              "-shared -fPIC -static-libstdc++ -I\"" + repoRoot.string() + "\" \"" + cppPath.string() + "\"" + evalFlagsNoLang + androidQjs + " "
+                              "\"" + hostCpp.string() + "\" -landroid -llog -lEGL -lGLESv2 -lOpenSLES -o \"" + soOut.string() + "\"";
             if (verbose) std::cout << "[package:apk:" << abi << "] " << cmd << "\n";
             std::string out;
             if (detail::execCmd(cmd, out) != 0) {
@@ -1163,6 +1389,15 @@ public class MemeNativeActivity extends NativeActivity {
                 "                <data android:scheme=\"" + detail::xmlEscape(schemeClean) + "\" />\n"
                 "            </intent-filter>";
         }
+        std::string aliasXml;
+        if (hasDex) {
+            aliasXml =
+                "\n        <activity-alias android:name=\"android.app.NativeActivity\"\n"
+                "            android:targetActivity=\"dev.memelang.host.MemeNativeActivity\"\n"
+                "            android:exported=\"true\">\n"
+                "            <meta-data android:name=\"android.app.lib_name\" android:value=\"memeapp\" />\n"
+                "        </activity-alias>";
+        }
         std::string activityCls = hasDex ? "dev.memelang.host.MemeNativeActivity" : "android.app.NativeActivity";
         std::string manifest = R"(<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -1173,14 +1408,14 @@ public class MemeNativeActivity extends NativeActivity {
 )" + androidPermsXml + R"(    <application android:label=")" + detail::xmlEscape(displayTitle) + R"(" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:hasCode=")" + (hasDex ? "true" : "false") + R"(" android:extractNativeLibs="false">
         <activity android:name=")" + activityCls + R"("
             android:label=")" + detail::xmlEscape(displayTitle) + R"("
-            android:configChanges="orientation|keyboardHidden|screenSize|smallestScreenSize"
+            android:configChanges="density|fontScale|keyboard|keyboardHidden|layoutDirection|locale|mcc|mnc|navigation|orientation|screenLayout|screenSize|smallestScreenSize|touchscreen|uiMode"
             android:exported="true">
             <meta-data android:name="android.app.lib_name" android:value="memeapp" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>)" + schemeFilter + R"(
-        </activity>
+        </activity>)" + aliasXml + R"(
     </application>
 </manifest>
 )";
@@ -1325,7 +1560,7 @@ public class MemeNativeActivity extends NativeActivity {
         std::string cmdDev = "xcrun --sdk iphoneos clang++ -std=c++20 -O3 -DNDEBUG -DMEME_NO_DEPTH_GUARD "
                              "-arch arm64 -miphoneos-version-min=15.0 -fobjc-arc -DMEME_HOST_PROVIDES_MAIN "
                              "-I\"" + repoRoot.string() + "\" -x objective-c++ \"" + cppPath.string() + "\" "
-                             "\"" + hostMm.string() + "\"" + evalFlags + " -framework UIKit -framework Metal -framework QuartzCore -framework Foundation -framework UserNotifications "
+                             "\"" + hostMm.string() + "\"" + evalFlags + " -framework UIKit -framework Metal -framework QuartzCore -framework Foundation -framework AudioToolbox -framework GameController -framework UserNotifications "
                              + std::string(usesJsBridge ? "-framework JavaScriptCore " : "") +
                              "-o \"" + devBin.string() + "\"";
         if (verbose) std::cout << "[package:ipa] " << cmdDev << "\n";
@@ -1356,7 +1591,7 @@ public class MemeNativeActivity extends NativeActivity {
         std::string cmdSim = "xcrun --sdk iphonesimulator clang++ -std=c++20 -O3 -DNDEBUG -DMEME_NO_DEPTH_GUARD "
                              "-arch " + simArch + " -mios-simulator-version-min=15.0 -fobjc-arc -DMEME_HOST_PROVIDES_MAIN "
                              "-I\"" + repoRoot.string() + "\" -x objective-c++ \"" + cppPath.string() + "\" "
-                             "\"" + hostMm.string() + "\"" + evalFlags + " -framework UIKit -framework Metal -framework QuartzCore -framework Foundation -framework UserNotifications "
+                             "\"" + hostMm.string() + "\"" + evalFlags + " -framework UIKit -framework Metal -framework QuartzCore -framework Foundation -framework AudioToolbox -framework GameController -framework UserNotifications "
                              + std::string(usesJsBridge ? "-framework JavaScriptCore " : "") +
                              "-o \"" + simBin.string() + "\"";
         if (detail::execCmd(cmdSim, out) == 0) {
@@ -1434,7 +1669,7 @@ public class MemeNativeActivity extends NativeActivity {
             "      \"source\": \"/(.*)\\\\.wasm\",\n"
             "      \"headers\": [\n"
             "        { \"key\": \"Content-Type\", \"value\": \"application/wasm\" },\n"
-            "        { \"key\": \"Cache-Control\", \"value\": \"public, max-age=31536000, immutable\" }\n"
+            "        { \"key\": \"Cache-Control\", \"value\": \"public, max-age=0, must-revalidate\" }\n"
             "      ]\n"
             "    }\n"
             "  ]\n"
@@ -1451,7 +1686,9 @@ public class MemeNativeActivity extends NativeActivity {
                 std::ostringstream sss;
                 if (sf.is_open()) sss << sf.rdbuf();
                 std::string entryTxt = sss.str();
-                bool hasEgui = (entryTxt.find("egui.") != std::string::npos);
+                bool hasEgui = (entryTxt.find("egui.") != std::string::npos) ||
+                               (cppCode.find("gfxBegin3D") != std::string::npos) ||
+                               (cppCode.find("gfxCreateMesh") != std::string::npos);
                 bool hasJsx = (entryTxt.find("</") != std::string::npos || entryTxt.find("/>") != std::string::npos);
                 renderer = (hasEgui && !hasJsx) ? "canvas" : "dom";
             }
@@ -1540,12 +1777,17 @@ public class MemeNativeActivity extends NativeActivity {
                                   "\"_meme_web_get_atlas_rgba\",\"_meme_web_get_atlas_version\",\"_meme_web_get_atlas_width\",\"_meme_web_get_atlas_height\",\"_meme_web_get_commands_json\","
                                   "\"_meme_web_get_hit_regions_json\",\"_meme_web_get_agent_snapshot\","
                                   "\"_meme_web_pointer_move\",\"_meme_web_pointer_down\",\"_meme_web_pointer_up\","
-                                  "\"_meme_web_scroll\",\"_meme_web_key_event\",\"_meme_web_tick\","
+                                  "\"_meme_web_scroll\",\"_meme_web_key_event\",\"_meme_web_tick\",\"_meme_web_get_target_fps\","
+                                  "\"_meme_web_key_up_str\",\"_meme_web_pointer_delta\",\"_meme_web_set_pointer_locked\",\"_meme_web_is_pointer_locked\","
+                                  "\"_meme_web_is_game_touch_mode\",\"_meme_web_touch_event\",\"_meme_web_gamepad_update\",\"_meme_web_is_immediate_mode\","
+                                  "\"_meme_web_get_3d_pass_count\",\"_meme_web_get_3d_pass_floats_ptr\",\"_meme_web_get_3d_cmd_count\",\"_meme_web_get_3d_cmd_ints_ptr\",\"_meme_web_get_3d_cmd_floats_ptr\","
+                                  "\"_meme_web_get_3d_passes_json\",\"_meme_web_get_3d_tex_version\",\"_meme_web_get_3d_tex_width\",\"_meme_web_get_3d_tex_height\",\"_meme_web_get_3d_tex_nearest\",\"_meme_web_get_3d_tex_rgba\","
+                                  "\"_meme_web_get_3d_mesh_version\",\"_meme_web_get_3d_vertex_ptr\",\"_meme_web_get_3d_vertex_bytes\",\"_meme_web_get_3d_index_ptr\",\"_meme_web_get_3d_index_bytes\","
                                   "\"_meme_web_set_clipboard\",\"_meme_web_get_clipboard\",\"_meme_web_agent_act\",\"_meme_web_set_route\","
                                   "\"_meme_native_complete_async\",\"_meme_native_complete_perm_async\",\"_malloc\",\"_free\"]'";
-        std::string cmd = envPrefix + "\"" + empp + "\" -std=c++20 -O3 -fexceptions -DMEME_HOST_PROVIDES_MAIN "
+        std::string cmd = envPrefix + "\"" + empp + "\" -std=c++20 -O3 -fexceptions -DMEME_HOST_PROVIDES_MAIN -lidbfs.js "
                           "-I\"" + repoRoot.string() + "\" -s WASM=1 -s EXPORTED_FUNCTIONS=" + exportedFns + " "
-                          "-s EXPORTED_RUNTIME_METHODS='[\"ccall\",\"cwrap\",\"UTF8ToString\",\"stringToUTF8\",\"HEAPU8\",\"HEAPU32\"]' "
+                          "-s EXPORTED_RUNTIME_METHODS='[\"ccall\",\"cwrap\",\"UTF8ToString\",\"stringToUTF8\",\"HEAPU8\",\"HEAPU32\",\"HEAP32\",\"HEAPF32\",\"HEAP16\",\"FS\",\"IDBFS\"]' "
                           "-s STACK_SIZE=4194304 -s INITIAL_MEMORY=33554432 -s ALLOW_MEMORY_GROWTH=1 \"" + cppPath.string() + "\"" + evalFlagsNoLang + " -o \"" + jsPath.string() + "\"";
         if (verbose) std::cout << "[package:web] " << cmd << "\n";
         std::string out;
@@ -1553,11 +1795,27 @@ public class MemeNativeActivity extends NativeActivity {
             res.error = "Wasm web build failed:\n" + out;
             return res;
         }
-        std::string htmlShell = MemeWebHost::generateZeroDomHtmlShell(pkgName + ".js", displayTitle, cfg.themeColor, true, permissionsPolicy);
+        std::filesystem::path wasmPath = webDir / (pkgName + ".wasm");
+        uint64_t bHash = 14695981039346656037ULL;
+        auto mixFileHash = [&](const std::filesystem::path &fp) {
+            std::ifstream hf(fp, std::ios::binary);
+            char buf[8192];
+            while (hf.read(buf, sizeof(buf)) || hf.gcount() > 0) {
+                std::streamsize n = hf.gcount();
+                for (std::streamsize i = 0; i < n; ++i) {
+                    bHash ^= static_cast<uint8_t>(buf[i]);
+                    bHash *= 1099511628211ULL;
+                }
+            }
+        };
+        mixFileHash(jsPath);
+        mixFileHash(wasmPath);
+        std::ostringstream hss;
+        hss << std::hex << (bHash & 0xffffffffULL);
+        std::string htmlShell = MemeWebHost::generateZeroDomHtmlShell(pkgName + ".js?v=" + hss.str(), displayTitle, cfg.themeColor, true, permissionsPolicy);
         detail::writeFileText(htmlPath, htmlShell);
         detail::writeFileText(notFoundPath, htmlShell);
 
-        std::filesystem::path wasmPath = webDir / (pkgName + ".wasm");
         return finishOk(htmlPath.string(), {
             htmlPath.string(), jsPath.string(), wasmPath.string(), favPath.string(),
             icon192Path.string(), icon512Path.string(), manifestWebPath.string(),

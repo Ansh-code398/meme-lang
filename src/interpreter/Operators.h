@@ -30,15 +30,15 @@ inline Value add(const Value &a, const Value &b)
     // Fast Numeric Dispatch
     if (da.isNumeric() && db.isNumeric())
     {
-        if (da.isInteger() && db.isInteger())
+        if (!da.isChar() && !db.isChar() && da.isInteger() && db.isInteger())
         {
             // Byte fast path
             if (da.isByte() && db.isByte())
             {
                 return Value(static_cast<uint8_t>(da.asByte() + db.asByte()));
             }
-            // 32-bit int fast path
-            if (da.isInt32() && db.isInt32())
+            // 32-bit int fast path (includes byte + int32)
+            if ((da.isByte() || da.isInt32()) && (db.isByte() || db.isInt32()))
             {
                 int res32 = 0;
                 if (!__builtin_add_overflow(da.asInt32(), db.asInt32(), &res32))
@@ -58,8 +58,8 @@ inline Value add(const Value &a, const Value &b)
             }
             return Value(result);
         }
-        // Float32 fast path
-        if (da.isFloat() && db.isFloat())
+        // Float32 path (when neither is double/point and at least one is float32)
+        if (!da.isDouble() && !db.isDouble() && (da.isFloat() || db.isFloat()))
         {
             return Value(da.asFloat() + db.asFloat());
         }
@@ -152,13 +152,13 @@ inline Value subtract(const Value &a, const Value &b)
 
     if (da.isNumeric() && db.isNumeric())
     {
-        if (da.isInteger() && db.isInteger())
+        if (!da.isChar() && !db.isChar() && da.isInteger() && db.isInteger())
         {
             if (da.isByte() && db.isByte())
             {
                 return Value(static_cast<uint8_t>(da.asByte() - db.asByte()));
             }
-            if (da.isInt32() && db.isInt32())
+            if ((da.isByte() || da.isInt32()) && (db.isByte() || db.isInt32()))
             {
                 int res32 = 0;
                 if (!__builtin_sub_overflow(da.asInt32(), db.asInt32(), &res32))
@@ -177,7 +177,7 @@ inline Value subtract(const Value &a, const Value &b)
             }
             return Value(result);
         }
-        if (da.isFloat() && db.isFloat())
+        if (!da.isDouble() && !db.isDouble() && (da.isFloat() || db.isFloat()))
         {
             return Value(da.asFloat() - db.asFloat());
         }
@@ -228,13 +228,13 @@ inline Value multiply(const Value &a, const Value &b)
 
     if (da.isNumeric() && db.isNumeric())
     {
-        if (da.isInteger() && db.isInteger())
+        if (!da.isChar() && !db.isChar() && da.isInteger() && db.isInteger())
         {
             if (da.isByte() && db.isByte())
             {
                 return Value(static_cast<uint8_t>(da.asByte() * db.asByte()));
             }
-            if (da.isInt32() && db.isInt32())
+            if ((da.isByte() || da.isInt32()) && (db.isByte() || db.isInt32()))
             {
                 int res32 = 0;
                 if (!__builtin_mul_overflow(da.asInt32(), db.asInt32(), &res32))
@@ -253,7 +253,7 @@ inline Value multiply(const Value &a, const Value &b)
             }
             return Value(result);
         }
-        if (da.isFloat() && db.isFloat())
+        if (!da.isDouble() && !db.isDouble() && (da.isFloat() || db.isFloat()))
         {
             return Value(da.asFloat() * db.asFloat());
         }
@@ -367,13 +367,27 @@ inline Value divide(const Value &a, const Value &b)
 
     if (da.isNumeric() && db.isNumeric())
     {
-        if (da.isInteger() && db.isInteger())
+        if (!da.isChar() && !db.isChar() && da.isInteger() && db.isInteger())
         {
             long long rhs = db.asInt();
             if (rhs == 0)
             {
                 throw std::runtime_error(
                     "Kya coder banega re tu? 0 se divide karke brahmand khatam karega kya!");
+            }
+            if (da.isByte() && db.isByte())
+            {
+                return Value(static_cast<uint8_t>(da.asByte() / db.asByte()));
+            }
+            if ((da.isByte() || da.isInt32()) && (db.isByte() || db.isInt32()))
+            {
+                int lhs32 = da.asInt32();
+                int rhs32 = db.asInt32();
+                if (lhs32 == std::numeric_limits<int>::min() && rhs32 == -1)
+                {
+                    return Value(static_cast<long long>(lhs32) / rhs32);
+                }
+                return Value(lhs32 / rhs32);
             }
             long long lhs = da.asInt();
             if (lhs == std::numeric_limits<long long>::min() && rhs == -1)
@@ -382,6 +396,16 @@ inline Value divide(const Value &a, const Value &b)
                     "Integer overflow ho gaya! Is hisaab ko sambhalne ki aukaat nahi hai.");
             }
             return Value(lhs / rhs);
+        }
+        if (!da.isDouble() && !db.isDouble() && (da.isFloat() || db.isFloat()))
+        {
+            float rhs = db.asFloat();
+            if (rhs == 0.0f)
+            {
+                throw std::runtime_error(
+                    "Kya coder banega re tu? 0 se divide karke brahmand khatam karega kya!");
+            }
+            return Value(da.asFloat() / rhs);
         }
         double rhs = db.asDouble();
         if (rhs == 0.0)
@@ -412,12 +436,26 @@ inline Value modulo(const Value &a, const Value &b)
     Value da = a.deref();
     Value db = b.deref();
 
-    if (da.isInteger() && db.isInteger())
+    if (!da.isChar() && !db.isChar() && da.isInteger() && db.isInteger())
     {
         long long rhs = db.asInt();
         if (rhs == 0)
         {
             throw std::runtime_error("0 se modulo (%) karne chale ho? Maths teacher ko heart attack aa jayega!");
+        }
+        if (da.isByte() && db.isByte())
+        {
+            return Value(static_cast<uint8_t>(da.asByte() % db.asByte()));
+        }
+        if ((da.isByte() || da.isInt32()) && (db.isByte() || db.isInt32()))
+        {
+            int lhs32 = da.asInt32();
+            int rhs32 = db.asInt32();
+            if (lhs32 == std::numeric_limits<int>::min() && rhs32 == -1)
+            {
+                return Value(static_cast<int>(0));
+            }
+            return Value(lhs32 % rhs32);
         }
         long long lhs = da.asInt();
         return Value(lhs % rhs);
@@ -582,6 +620,165 @@ inline Value greaterThanEqual(const Value &a, const Value &b)
     }
     throw std::runtime_error(
         "Seb ko santre se mat tolo! '" + da.typeName() + "' aur '" + db.typeName() + "' ko compare (>=) nahi kar sakte!");
+}
+
+inline bool isBitwiseInt(const Value &v)
+{
+    return !v.isChar() && v.isInteger();
+}
+
+inline Value bitwiseAnd(const Value &a, const Value &b)
+{
+    if (std::holds_alternative<long long>(a.data) && std::holds_alternative<long long>(b.data))
+    {
+        return Value(std::get<long long>(a.data) & std::get<long long>(b.data));
+    }
+    Value da = a.deref();
+    Value db = b.deref();
+    if (!isBitwiseInt(da) || !isBitwiseInt(db))
+    {
+        throw std::runtime_error(
+            "Bitwise '&' sirf integer numbers par chal sakta hai, '" + da.typeName() +
+            "' aur '" + db.typeName() + "' par nahi!");
+    }
+    if (da.isByte() && db.isByte())
+    {
+        return Value(static_cast<uint8_t>(da.asByte() & db.asByte()));
+    }
+    if ((da.isByte() || da.isInt32()) && (db.isByte() || db.isInt32()))
+    {
+        return Value(static_cast<int>(da.asInt32() & db.asInt32()));
+    }
+    return Value(static_cast<long long>(da.asInt() & db.asInt()));
+}
+
+inline Value bitwiseOr(const Value &a, const Value &b)
+{
+    if (std::holds_alternative<long long>(a.data) && std::holds_alternative<long long>(b.data))
+    {
+        return Value(std::get<long long>(a.data) | std::get<long long>(b.data));
+    }
+    Value da = a.deref();
+    Value db = b.deref();
+    if (!isBitwiseInt(da) || !isBitwiseInt(db))
+    {
+        throw std::runtime_error(
+            "Bitwise '|' sirf integer numbers par chal sakta hai, '" + da.typeName() +
+            "' aur '" + db.typeName() + "' par nahi!");
+    }
+    if (da.isByte() && db.isByte())
+    {
+        return Value(static_cast<uint8_t>(da.asByte() | db.asByte()));
+    }
+    if ((da.isByte() || da.isInt32()) && (db.isByte() || db.isInt32()))
+    {
+        return Value(static_cast<int>(da.asInt32() | db.asInt32()));
+    }
+    return Value(static_cast<long long>(da.asInt() | db.asInt()));
+}
+
+inline Value bitwiseXor(const Value &a, const Value &b)
+{
+    if (std::holds_alternative<long long>(a.data) && std::holds_alternative<long long>(b.data))
+    {
+        return Value(std::get<long long>(a.data) ^ std::get<long long>(b.data));
+    }
+    Value da = a.deref();
+    Value db = b.deref();
+    if (!isBitwiseInt(da) || !isBitwiseInt(db))
+    {
+        throw std::runtime_error(
+            "Bitwise '^' sirf integer numbers par chal sakta hai, '" + da.typeName() +
+            "' aur '" + db.typeName() + "' par nahi!");
+    }
+    if (da.isByte() && db.isByte())
+    {
+        return Value(static_cast<uint8_t>(da.asByte() ^ db.asByte()));
+    }
+    if ((da.isByte() || da.isInt32()) && (db.isByte() || db.isInt32()))
+    {
+        return Value(static_cast<int>(da.asInt32() ^ db.asInt32()));
+    }
+    return Value(static_cast<long long>(da.asInt() ^ db.asInt()));
+}
+
+inline Value bitwiseNot(const Value &a)
+{
+    Value da = a.deref();
+    if (!isBitwiseInt(da))
+    {
+        throw std::runtime_error(
+            "Bitwise '~' sirf integer numbers par chal sakta hai, '" + da.typeName() + "' par nahi!");
+    }
+    if (da.isByte())
+    {
+        return Value(static_cast<uint8_t>(~da.asByte()));
+    }
+    if (da.isInt32())
+    {
+        return Value(static_cast<int>(~da.asInt32()));
+    }
+    return Value(static_cast<long long>(~da.asInt()));
+}
+
+inline Value shiftLeft(const Value &a, const Value &b)
+{
+    Value da = a.deref();
+    Value db = b.deref();
+    if (!isBitwiseInt(da) || !isBitwiseInt(db))
+    {
+        throw std::runtime_error(
+            "Bitwise '<<' sirf integer numbers par chal sakta hai, '" + da.typeName() +
+            "' aur '" + db.typeName() + "' par nahi!");
+    }
+    long long shift = db.asInt();
+    if (shift < 0)
+    {
+        throw std::runtime_error("Bitwise '<<' mein negative shift allowed nahi hai!");
+    }
+    if (da.isByte() && db.isByte())
+    {
+        if (shift >= 8) return Value(static_cast<uint8_t>(0));
+        return Value(static_cast<uint8_t>((static_cast<unsigned>(da.asByte()) << shift) & 0xFF));
+    }
+    if ((da.isByte() || da.isInt32()) && (db.isByte() || db.isInt32()))
+    {
+        if (shift >= 32) return Value(static_cast<int>(0));
+        return Value(static_cast<int>(static_cast<uint32_t>(da.asInt32()) << shift));
+    }
+    if (shift >= 64) return Value(static_cast<long long>(0));
+    return Value(static_cast<long long>(static_cast<uint64_t>(da.asInt()) << shift));
+}
+
+inline Value shiftRight(const Value &a, const Value &b)
+{
+    Value da = a.deref();
+    Value db = b.deref();
+    if (!isBitwiseInt(da) || !isBitwiseInt(db))
+    {
+        throw std::runtime_error(
+            "Bitwise '>>' sirf integer numbers par chal sakta hai, '" + da.typeName() +
+            "' aur '" + db.typeName() + "' par nahi!");
+    }
+    long long shift = db.asInt();
+    if (shift < 0)
+    {
+        throw std::runtime_error("Bitwise '>>' mein negative shift allowed nahi hai!");
+    }
+    if (da.isByte() && db.isByte())
+    {
+        if (shift >= 8) return Value(static_cast<uint8_t>(0));
+        return Value(static_cast<uint8_t>(da.asByte() >> shift));
+    }
+    if ((da.isByte() || da.isInt32()) && (db.isByte() || db.isInt32()))
+    {
+        int v = da.asInt32();
+        if (shift >= 32) return Value(static_cast<int>(v < 0 ? -1 : 0));
+        return Value(static_cast<int>(v >> shift));
+    }
+    long long v = da.asInt();
+    if (shift >= 64) return Value(v < 0 ? static_cast<long long>(-1) : static_cast<long long>(0));
+    return Value(static_cast<long long>(v >> shift));
 }
 
 #endif

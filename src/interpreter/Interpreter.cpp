@@ -4,6 +4,11 @@
 #include "../ui/TailwindEngine.h"
 #include "../ui/DevServerState.h"
 #include "../ui/NativeDesktopWindow.h"
+#if defined(_WIN32) && !defined(MEME_NO_INTERP_DESKTOP)
+#include "../hosts/windows/MemeWindowsHost.h"
+#elif defined(__linux__) && !defined(__ANDROID__) && !defined(MEME_NO_INTERP_DESKTOP)
+#include "../hosts/linux/MemeLinuxHost.h"
+#endif
 #include <stdexcept>
 #include <iostream>
 #include <sstream>
@@ -1093,6 +1098,18 @@ static bool memeDepsChanged(const std::vector<Value> &prev, const Value &depsLis
     return false;
 }
 
+static std::mt19937 &getSharedRandomEngine()
+{
+    static std::mt19937 gen(std::random_device{}());
+    return gen;
+}
+
+static std::mutex &getSharedRandomMutex()
+{
+    static std::mutex mtx;
+    return mtx;
+}
+
 static std::shared_ptr<MemeMap> createHisabModule()
 {
     auto m = std::make_shared<MemeMap>();
@@ -1274,10 +1291,19 @@ static std::shared_ptr<MemeMap> createHisabModule()
     m->set("bhaari", m->entries["max"]);
 
     m->set("clamp", Value(std::make_shared<NativeMethodCallable>("clamp", 3, [](Interpreter &, const std::vector<Value> &args) {
-        double v = args[0].deref().asDouble();
-        double mn = args[1].deref().asDouble();
-        double mx = args[2].deref().asDouble();
-        return Value(std::clamp(v, mn, mx));
+        Value a0 = args[0].deref();
+        Value a1 = args[1].deref();
+        Value a2 = args[2].deref();
+        if (a0.isInteger() && a1.isInteger() && a2.isInteger()) {
+            long long mn = a1.asInt();
+            long long mx = a2.asInt();
+            if (mn > mx) std::swap(mn, mx);
+            return Value(std::clamp(a0.asInt(), mn, mx));
+        }
+        double mn = a1.asDouble();
+        double mx = a2.asDouble();
+        if (mn > mx) std::swap(mn, mx);
+        return Value(std::clamp(a0.asDouble(), mn, mx));
     })));
 
     // Number Theory
@@ -1339,18 +1365,18 @@ static std::shared_ptr<MemeMap> createHisabModule()
 
     // Backward compatibility: tukka and tukka_num
     m->set("tukka", Value(std::make_shared<NativeMethodCallable>("tukka", 0, [](Interpreter &, const std::vector<Value> &) {
-        static std::mt19937 gen(std::random_device{}());
-        static std::uniform_real_distribution<double> dist(0.0, 1.0);
-        return Value(dist(gen));
+        std::lock_guard<std::mutex> lock(getSharedRandomMutex());
+        std::uniform_real_distribution<double> dist(0.0, 1.0);
+        return Value(dist(getSharedRandomEngine()));
     })));
 
     m->set("tukka_num", Value(std::make_shared<NativeMethodCallable>("tukka_num", 2, [](Interpreter &, const std::vector<Value> &args) {
         long long mn = toLongLong(args[0]);
         long long mx = toLongLong(args[1]);
         if (mn > mx) std::swap(mn, mx);
-        static std::mt19937 gen(std::random_device{}());
+        std::lock_guard<std::mutex> lock(getSharedRandomMutex());
         std::uniform_int_distribution<long long> dist(mn, mx);
-        return Value(dist(gen));
+        return Value(dist(getSharedRandomEngine()));
     })));
 
     return m;
@@ -1362,9 +1388,9 @@ static std::shared_ptr<MemeMap> createRandomModule()
     m->isModule = true;
 
     m->set("random", Value(std::make_shared<NativeMethodCallable>("random", 0, [](Interpreter &, const std::vector<Value> &) {
-        static std::mt19937 gen(std::random_device{}());
-        static std::uniform_real_distribution<double> dist(0.0, 1.0);
-        return Value(dist(gen));
+        std::lock_guard<std::mutex> lock(getSharedRandomMutex());
+        std::uniform_real_distribution<double> dist(0.0, 1.0);
+        return Value(dist(getSharedRandomEngine()));
     })));
     m->set("tukka", m->entries["random"]);
 
@@ -1372,9 +1398,9 @@ static std::shared_ptr<MemeMap> createRandomModule()
         long long mn = args[0].deref().asInt();
         long long mx = args[1].deref().asInt();
         if (mn > mx) std::swap(mn, mx);
-        static std::mt19937 gen(std::random_device{}());
+        std::lock_guard<std::mutex> lock(getSharedRandomMutex());
         std::uniform_int_distribution<long long> dist(mn, mx);
-        return Value(dist(gen));
+        return Value(dist(getSharedRandomEngine()));
     })));
     m->set("tukka_num", m->entries["randint"]);
 
@@ -1382,31 +1408,31 @@ static std::shared_ptr<MemeMap> createRandomModule()
         double mn = args[0].deref().asDouble();
         double mx = args[1].deref().asDouble();
         if (mn > mx) std::swap(mn, mx);
-        static std::mt19937 gen(std::random_device{}());
+        std::lock_guard<std::mutex> lock(getSharedRandomMutex());
         std::uniform_real_distribution<double> dist(mn, mx);
-        return Value(dist(gen));
+        return Value(dist(getSharedRandomEngine()));
     })));
 
     m->set("choice", Value(std::make_shared<NativeMethodCallable>("choice", 1, [](Interpreter &, const std::vector<Value> &args) {
         Value v = args[0].deref();
-        static std::mt19937 gen(std::random_device{}());
+        std::lock_guard<std::mutex> lock(getSharedRandomMutex());
         if (v.isList()) {
             auto l = v.getList();
             if (l->elements.empty()) throw std::runtime_error("choice() cannot pick from an empty list!");
             std::uniform_int_distribution<size_t> dist(0, l->elements.size() - 1);
-            return l->elements[dist(gen)];
+            return l->elements[dist(getSharedRandomEngine())];
         }
         if (v.isTuple()) {
             auto t = v.getTuple();
             if (t->elements.empty()) throw std::runtime_error("choice() cannot pick from an empty tuple!");
             std::uniform_int_distribution<size_t> dist(0, t->elements.size() - 1);
-            return t->elements[dist(gen)];
+            return t->elements[dist(getSharedRandomEngine())];
         }
         if (std::holds_alternative<std::string>(v.data)) {
             const auto &s = std::get<std::string>(v.data);
             if (s.empty()) throw std::runtime_error("choice() cannot pick from an empty string!");
             std::uniform_int_distribution<size_t> dist(0, s.size() - 1);
-            return Value(std::string(1, s[dist(gen)]));
+            return Value(std::string(1, s[dist(getSharedRandomEngine())]));
         }
         throw std::runtime_error("choice() requires a list, tuple, or string!");
     })));
@@ -1416,8 +1442,8 @@ static std::shared_ptr<MemeMap> createRandomModule()
         Value v = args[0].deref();
         if (!v.isList()) throw std::runtime_error("shuffle() requires a list!");
         auto l = v.getList();
-        static std::mt19937 gen(std::random_device{}());
-        std::shuffle(l->elements.begin(), l->elements.end(), gen);
+        std::lock_guard<std::mutex> lock(getSharedRandomMutex());
+        std::shuffle(l->elements.begin(), l->elements.end(), getSharedRandomEngine());
         return v;
     })));
     m->set("phent", m->entries["shuffle"]);
@@ -1432,8 +1458,8 @@ static std::shared_ptr<MemeMap> createRandomModule()
         else if (v.isSet()) pool = v.getSet()->elements;
         else throw std::runtime_error("sample() requires a list, tuple, or set!");
         if (static_cast<size_t>(k) > pool.size()) throw std::runtime_error("sample larger than population!");
-        static std::mt19937 gen(std::random_device{}());
-        std::shuffle(pool.begin(), pool.end(), gen);
+        std::lock_guard<std::mutex> lock(getSharedRandomMutex());
+        std::shuffle(pool.begin(), pool.end(), getSharedRandomEngine());
         pool.resize(static_cast<size_t>(k));
         return Value(std::make_shared<MemeList>(std::move(pool)));
     })));
@@ -1441,7 +1467,10 @@ static std::shared_ptr<MemeMap> createRandomModule()
 
     m->set("seed", Value(std::make_shared<NativeMethodCallable>("seed", 1, [](Interpreter &, const std::vector<Value> &args) {
         long long s = args[0].deref().asInt();
-        std::srand(static_cast<unsigned int>(s));
+        uint32_t seedVal = static_cast<uint32_t>(static_cast<uint64_t>(s));
+        std::lock_guard<std::mutex> lock(getSharedRandomMutex());
+        getSharedRandomEngine().seed(seedVal);
+        std::srand(static_cast<unsigned int>(seedVal));
         return Value(std::monostate{});
     })));
     m->set("beej", m->entries["seed"]);
@@ -2441,7 +2470,15 @@ static std::shared_ptr<MemeMap> createFileModule()
     auto existsFn = [](Interpreter &, const std::vector<Value> &args) -> Value {
         std::string path = args[0].deref().toString();
         std::error_code ec;
-        return Value(std::filesystem::exists(path, ec));
+        if (std::filesystem::exists(path, ec)) return Value(true);
+#if defined(__EMSCRIPTEN__)
+        if (::access(path.c_str(), F_OK) == 0) return Value(true);
+        if (FILE *f = std::fopen(path.c_str(), "rb")) {
+            std::fclose(f);
+            return Value(true);
+        }
+#endif
+        return Value(false);
     };
     m->set("hai_kya", Value(std::make_shared<NativeMethodCallable>("hai_kya", 1, existsFn)));
     m->set("exists", m->entries["hai_kya"]);
@@ -6351,7 +6388,28 @@ static std::shared_ptr<MemeMap> createNativeModule(Interpreter &interpreter)
         if (isHeadless()) return Value(true);
         return Value(MemeNative::playSound(a[0].deref().toString()));
     })));
+    audioMod->set("createPcm", Value(std::make_shared<NativeMethodCallable>("createPcm", 2, [](Interpreter &, const std::vector<Value> &a) -> Value {
+        Value bArg = a[0].deref();
+        if (!bArg.isBytes()) return Value(static_cast<long long>(-1));
+        auto mb = bArg.getBytes();
+        if (!mb) return Value(static_cast<long long>(-1));
+        int sr = static_cast<int>(toLongLong(a[1]));
+        return Value(static_cast<long long>(MemeNative::createPcm(mb->data, sr)));
+    })));
+    audioMod->set("playPcm", Value(std::make_shared<NativeMethodCallable>("playPcm", 1, 3, [](Interpreter &, const std::vector<Value> &a) -> Value {
+        int sid = static_cast<int>(toLongLong(a[0]));
+        double vol = a.size() > 1 ? a[1].deref().asDouble() : 1.0;
+        double pitch = a.size() > 2 ? a[2].deref().asDouble() : 1.0;
+        return Value(MemeNative::playPcm(sid, vol, pitch));
+    })));
     m->set("audio", Value(audioMod));
+
+    auto nativeAppMod = std::make_shared<MemeMap>();
+    nativeAppMod->isModule = true;
+    nativeAppMod->set("syncStorage", Value(std::make_shared<NativeMethodCallable>("syncStorage", 0, [](Interpreter &, const std::vector<Value> &) -> Value {
+        return Value(MemeNative::syncStorage());
+    })));
+    m->set("app", Value(nativeAppMod));
 
     auto locMod = std::make_shared<MemeMap>();
     locMod->isModule = true;
@@ -6469,6 +6527,9 @@ static std::shared_ptr<MemeMap> createAppModule(Interpreter &interpreter)
     m->set("open_url", launcherMap->entries["openUrl"]);
     m->set("openUrl", launcherMap->entries["openUrl"]);
     m->set("share", nativeMap->entries["share"]);
+    m->set("syncStorage", Value(std::make_shared<NativeMethodCallable>("syncStorage", 0, [](Interpreter &, const std::vector<Value> &) -> Value {
+        return Value(MemeNative::syncStorage());
+    })));
     m->set("haptic", hapticsMap->entries["impact"]);
     m->set("device_info", deviceMap->entries["info"]);
     m->set("battery", nativeMap->entries["battery"]);
@@ -9625,8 +9686,14 @@ static std::shared_ptr<MemeMap> createUiModule(Interpreter &interpreter)
             }
         }
         return Value(true);
+#elif defined(_WIN32) && !defined(MEME_NO_INTERP_DESKTOP)
+        MemeUI::runWindowsNativeApp(winTitle, interpreter.uiSession, 1040, 720, [&interpreter]() { interpreter.triggerUiRerender(); });
+        return Value(true);
+#elif defined(__linux__) && !defined(__ANDROID__) && !defined(MEME_NO_INTERP_DESKTOP)
+        MemeUI::runLinuxNativeApp(winTitle, interpreter.uiSession, 1040, 720, [&interpreter]() { interpreter.triggerUiRerender(); });
+        return Value(true);
 #else
-        std::cout << "[MEME_UI] Native desktop window currently macOS Cocoa par supported hai.\n";
+        std::cout << "[MEME_UI] Native desktop window unsupported on this target.\n";
         return Value(false);
 #endif
     };
@@ -11374,6 +11441,135 @@ static Value getBytesMethod(const std::shared_ptr<MemeBytes> &bytes, const std::
             return Value(std::monostate{});
         }));
     }
+    if (name == "read_f32_le")
+    {
+        return Value(std::make_shared<NativeMethodCallable>(name, 1, [bytes](Interpreter &, const std::vector<Value> &args) {
+            if (!bytes) throw std::runtime_error("Bytes object is null!");
+            Value offVal = args[0].deref();
+            if (!offVal.isNumeric()) throw std::runtime_error("read_f32_le: offset number hona chahiye!");
+            long long offset = offVal.asInt();
+            if (offset < 0 || static_cast<size_t>(offset) + 4 > bytes->data.size())
+                throw std::runtime_error("Aukaat ke bahar! read_f32_le offset " + std::to_string(offset) +
+                                         " out of bounds (length " + std::to_string(bytes->data.size()) + ")");
+            size_t idx = static_cast<size_t>(offset);
+            uint32_t bits = static_cast<uint32_t>(bytes->data[idx]) |
+                           (static_cast<uint32_t>(bytes->data[idx + 1]) << 8) |
+                           (static_cast<uint32_t>(bytes->data[idx + 2]) << 16) |
+                           (static_cast<uint32_t>(bytes->data[idx + 3]) << 24);
+            float f;
+            std::memcpy(&f, &bits, sizeof(f));
+            return Value(f);
+        }));
+    }
+    if (name == "write_f32_le")
+    {
+        return Value(std::make_shared<NativeMethodCallable>(name, 2, [bytes](Interpreter &, const std::vector<Value> &args) {
+            if (!bytes) throw std::runtime_error("Bytes object is null!");
+            Value offVal = args[0].deref();
+            Value vVal = args[1].deref();
+            if (!offVal.isNumeric() || !vVal.isNumeric())
+                throw std::runtime_error("write_f32_le: offset aur value number hone chahiye!");
+            long long offset = offVal.asInt();
+            if (offset < 0 || static_cast<size_t>(offset) + 4 > bytes->data.size())
+                throw std::runtime_error("Aukaat ke bahar! write_f32_le offset " + std::to_string(offset) +
+                                         " out of bounds (length " + std::to_string(bytes->data.size()) + ")");
+            size_t idx = static_cast<size_t>(offset);
+            float f = vVal.asFloat();
+            uint32_t bits;
+            std::memcpy(&bits, &f, sizeof(bits));
+            bytes->data[idx]     = static_cast<uint8_t>(bits & 0xFF);
+            bytes->data[idx + 1] = static_cast<uint8_t>((bits >> 8) & 0xFF);
+            bytes->data[idx + 2] = static_cast<uint8_t>((bits >> 16) & 0xFF);
+            bytes->data[idx + 3] = static_cast<uint8_t>((bits >> 24) & 0xFF);
+            return Value(std::monostate{});
+        }));
+    }
+    if (name == "push_u16_le")
+    {
+        return Value(std::make_shared<NativeMethodCallable>(name, 1, [bytes](Interpreter &, const std::vector<Value> &args) {
+            if (!bytes) throw std::runtime_error("Bytes object is null!");
+            Value vVal = args[0].deref();
+            if (!vVal.isNumeric()) throw std::runtime_error("push_u16_le: value number honi chahiye!");
+            uint16_t u = static_cast<uint16_t>(vVal.asInt());
+            bytes->data.push_back(static_cast<uint8_t>(u & 0xFF));
+            bytes->data.push_back(static_cast<uint8_t>((u >> 8) & 0xFF));
+            return Value(bytes);
+        }));
+    }
+    if (name == "push_u32_le")
+    {
+        return Value(std::make_shared<NativeMethodCallable>(name, 1, [bytes](Interpreter &, const std::vector<Value> &args) {
+            if (!bytes) throw std::runtime_error("Bytes object is null!");
+            Value vVal = args[0].deref();
+            if (!vVal.isNumeric()) throw std::runtime_error("push_u32_le: value number honi chahiye!");
+            uint32_t u = static_cast<uint32_t>(vVal.asInt());
+            bytes->data.push_back(static_cast<uint8_t>(u & 0xFF));
+            bytes->data.push_back(static_cast<uint8_t>((u >> 8) & 0xFF));
+            bytes->data.push_back(static_cast<uint8_t>((u >> 16) & 0xFF));
+            bytes->data.push_back(static_cast<uint8_t>((u >> 24) & 0xFF));
+            return Value(bytes);
+        }));
+    }
+    if (name == "push_f32_le")
+    {
+        return Value(std::make_shared<NativeMethodCallable>(name, 1, [bytes](Interpreter &, const std::vector<Value> &args) {
+            if (!bytes) throw std::runtime_error("Bytes object is null!");
+            Value vVal = args[0].deref();
+            if (!vVal.isNumeric()) throw std::runtime_error("push_f32_le: value number honi chahiye!");
+            float f = vVal.asFloat();
+            uint32_t bits;
+            std::memcpy(&bits, &f, sizeof(bits));
+            bytes->data.push_back(static_cast<uint8_t>(bits & 0xFF));
+            bytes->data.push_back(static_cast<uint8_t>((bits >> 8) & 0xFF));
+            bytes->data.push_back(static_cast<uint8_t>((bits >> 16) & 0xFF));
+            bytes->data.push_back(static_cast<uint8_t>((bits >> 24) & 0xFF));
+            return Value(bytes);
+        }));
+    }
+    if (name == "reserve")
+    {
+        return Value(std::make_shared<NativeMethodCallable>(name, 1, [bytes](Interpreter &, const std::vector<Value> &args) {
+            if (!bytes) throw std::runtime_error("Bytes object is null!");
+            Value capVal = args[0].deref();
+            if (!capVal.isNumeric()) throw std::runtime_error("reserve: capacity number honi chahiye!");
+            long long cap = capVal.asInt();
+            if (cap < 0) throw std::runtime_error("reserve: negative capacity allowed nahi hai!");
+            bytes->data.reserve(static_cast<size_t>(cap));
+            return Value(std::monostate{});
+        }));
+    }
+    if (name == "fill")
+    {
+        return Value(std::make_shared<NativeMethodCallable>(name, 1, 3, [bytes](Interpreter &, const std::vector<Value> &args) {
+            if (!bytes) throw std::runtime_error("Bytes object is null!");
+            Value vVal = args[0].deref();
+            if (!vVal.isNumeric()) throw std::runtime_error("fill: byte value number honi chahiye!");
+            uint8_t b = static_cast<uint8_t>(vVal.asInt() & 0xFF);
+            long long sz = static_cast<long long>(bytes->data.size());
+            long long start = 0;
+            long long end = sz;
+            if (args.size() > 1) {
+                Value sVal = args[1].deref();
+                if (!sVal.isNumeric()) throw std::runtime_error("fill: start index number hona chahiye!");
+                start = sVal.asInt();
+                if (start < 0) start += sz;
+                if (start < 0) start = 0;
+                if (start > sz) start = sz;
+            }
+            if (args.size() > 2) {
+                Value eVal = args[2].deref();
+                if (!eVal.isNumeric()) throw std::runtime_error("fill: end index number hona chahiye!");
+                end = eVal.asInt();
+                if (end < 0) end += sz;
+                if (end < 0) end = 0;
+                if (end > sz) end = sz;
+            }
+            if (start < end) {
+                std::fill(bytes->data.begin() + start, bytes->data.begin() + end, b);
+            }
+            return Value(std::monostate{});
+        }));
+    }
     if (name == "from_hex")
     {
         return Value(std::make_shared<NativeMethodCallable>(name, 1, [](Interpreter &, const std::vector<Value> &args) {
@@ -12982,21 +13178,40 @@ Interpreter::Interpreter(std::ostream &out, std::istream &in)
         })));
 
         eguiMod->set("step", Value(std::make_shared<NativeMethodCallable>("step", 0, 4, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
-            double dt = (a.size() > 0) ? a[0].deref().asDouble() : 16.0;
-            if (a.size() > 2) {
-                interp.uiSession.input.prevPointerX = interp.uiSession.input.pointerX;
-                interp.uiSession.input.prevPointerY = interp.uiSession.input.pointerY;
-                interp.uiSession.input.pointerX = static_cast<float>(a[1].deref().asDouble());
-                interp.uiSession.input.pointerY = static_cast<float>(a[2].deref().asDouble());
+            double dt = 16.0;
+            bool pressClick = false;
+            if (!a.empty() && a[0].deref().isMap()) {
+                auto mp = a[0].deref().getMap();
+                if (mp->has("dt")) dt = mp->get("dt").deref().asDouble();
+                if (mp->has("keyDown")) interp.uiSession.input.recordKeyDown(mp->get("keyDown").deref().toString());
+                if (mp->has("keyUp")) interp.uiSession.input.recordKeyUp(mp->get("keyUp").deref().toString());
+                if (mp->has("mouseDeltaX")) interp.uiSession.input.mouseDeltaX += mp->get("mouseDeltaX").deref().asDouble();
+                if (mp->has("mouseDeltaY")) interp.uiSession.input.mouseDeltaY += mp->get("mouseDeltaY").deref().asDouble();
+                if (mp->has("x") && mp->has("y")) {
+                    interp.uiSession.input.prevPointerX = interp.uiSession.input.pointerX;
+                    interp.uiSession.input.prevPointerY = interp.uiSession.input.pointerY;
+                    interp.uiSession.input.pointerX = static_cast<float>(mp->get("x").deref().asDouble());
+                    interp.uiSession.input.pointerY = static_cast<float>(mp->get("y").deref().asDouble());
+                }
+                if (mp->has("down")) pressClick = mp->get("down").deref().isTruthy();
+            } else {
+                dt = (a.size() > 0) ? a[0].deref().asDouble() : 16.0;
+                if (a.size() > 2) {
+                    interp.uiSession.input.prevPointerX = interp.uiSession.input.pointerX;
+                    interp.uiSession.input.prevPointerY = interp.uiSession.input.pointerY;
+                    interp.uiSession.input.pointerX = static_cast<float>(a[1].deref().asDouble());
+                    interp.uiSession.input.pointerY = static_cast<float>(a[2].deref().asDouble());
+                }
+                if (a.size() > 3 && a[3].deref().isTruthy()) pressClick = true;
             }
-            if (a.size() > 3 && a[3].deref().isTruthy()) {
+            if (pressClick) {
                 interp.uiSession.input.mousePressed[0] = true;
                 interp.uiSession.input.mouseDown[0] = true;
                 interp.uiSession.input.mouseReleased[0] = false;
             }
             interp.uiSession.tick(dt);
             interp.triggerUiRerender();
-            if (a.size() > 3 && a[3].deref().isTruthy()) {
+            if (pressClick) {
                 interp.uiSession.input.mousePressed[0] = false;
                 interp.uiSession.input.mouseDown[0] = false;
                 interp.uiSession.input.mouseReleased[0] = true;
@@ -13004,6 +13219,147 @@ Interpreter::Interpreter(std::ostream &out, std::istream &in)
                 interp.uiSession.input.mouseReleased[0] = false;
             }
             return Value(static_cast<int64_t>(interp.uiSession.lastCmds.size()));
+        })));
+
+        // --- M2 3D Graphics APIs ---
+        eguiMod->set("gfxCreateTexture", Value(std::make_shared<NativeMethodCallable>("gfxCreateTexture", 3, 4, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            int w = static_cast<int>(toLongLong(a[0]));
+            int h = static_cast<int>(toLongLong(a[1]));
+            Value bArg = a[2].deref();
+            if (!bArg.isBytes() || !bArg.getBytes()) return Value(static_cast<long long>(-1));
+            bool nearest = a.size() > 3 ? a[3].deref().isTruthy() : true;
+            return Value(static_cast<long long>(interp.uiSession.gfxCreateTexture(w, h, bArg.getBytes()->data, nearest)));
+        })));
+        eguiMod->set("gfxUpdateTexture", Value(std::make_shared<NativeMethodCallable>("gfxUpdateTexture", 4, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            int tid = static_cast<int>(toLongLong(a[0]));
+            int w = static_cast<int>(toLongLong(a[1]));
+            int h = static_cast<int>(toLongLong(a[2]));
+            Value bArg = a[3].deref();
+            if (!bArg.isBytes() || !bArg.getBytes()) return Value(false);
+            return Value(interp.uiSession.gfxUpdateTexture(tid, w, h, bArg.getBytes()->data));
+        })));
+        eguiMod->set("gfxDestroyTexture", Value(std::make_shared<NativeMethodCallable>("gfxDestroyTexture", 1, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            return Value(interp.uiSession.gfxDestroyTexture(static_cast<int>(toLongLong(a[0]))));
+        })));
+        eguiMod->set("gfxCreateMesh", Value(std::make_shared<NativeMethodCallable>("gfxCreateMesh", 0, [](Interpreter &interp, const std::vector<Value> &) -> Value {
+            return Value(static_cast<long long>(interp.uiSession.gfxCreateMesh()));
+        })));
+        eguiMod->set("gfxSetMesh", Value(std::make_shared<NativeMethodCallable>("gfxSetMesh", 3, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            int mid = static_cast<int>(toLongLong(a[0]));
+            Value vArg = a[1].deref();
+            Value iArg = a[2].deref();
+            if (!vArg.isBytes() || !vArg.getBytes() || !iArg.isBytes() || !iArg.getBytes()) return Value(false);
+            return Value(interp.uiSession.gfxSetMesh(mid, vArg.getBytes()->data, iArg.getBytes()->data));
+        })));
+        eguiMod->set("gfxDestroyMesh", Value(std::make_shared<NativeMethodCallable>("gfxDestroyMesh", 1, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            return Value(interp.uiSession.gfxDestroyMesh(static_cast<int>(toLongLong(a[0]))));
+        })));
+        eguiMod->set("gfxBegin3D", Value(std::make_shared<NativeMethodCallable>("gfxBegin3D", 8, 13, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            auto f = [&](size_t idx, float def) -> float { return idx < a.size() ? static_cast<float>(a[idx].deref().asDouble()) : def; };
+            interp.uiSession.gfxBegin3D(f(0, 0), f(1, 0), f(2, 0), f(3, 0), f(4, 0),
+                                        f(5, 70.0f), f(6, 0.1f), f(7, 200.0f),
+                                        f(8, 0.53f), f(9, 0.81f), f(10, 0.92f),
+                                        f(11, 48.0f), f(12, 128.0f));
+            return Value();
+        })));
+        eguiMod->set("gfxDrawMesh", Value(std::make_shared<NativeMethodCallable>("gfxDrawMesh", 2, 8, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            int mid = static_cast<int>(toLongLong(a[0]));
+            int tid = static_cast<int>(toLongLong(a[1]));
+            auto f = [&](size_t idx, float def) -> float { return idx < a.size() ? static_cast<float>(a[idx].deref().asDouble()) : def; };
+            int passMode = a.size() > 7 ? static_cast<int>(toLongLong(a[7])) : 0;
+            return Value(interp.uiSession.gfxDrawMesh(mid, tid, f(2, 0), f(3, 0), f(4, 0), f(5, 0), f(6, 1.0f), passMode));
+        })));
+        eguiMod->set("gfxEnd3D", Value(std::make_shared<NativeMethodCallable>("gfxEnd3D", 0, [](Interpreter &interp, const std::vector<Value> &) -> Value {
+            interp.uiSession.gfxEnd3D();
+            return Value();
+        })));
+
+        // --- M2 Unified Game Input APIs ---
+        eguiMod->set("isKeyDown", Value(std::make_shared<NativeMethodCallable>("isKeyDown", 1, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            std::string k = MemeUI::UiInputState::normalizeKeyName(a[0].deref().toString());
+            return Value(interp.uiSession.input.downKeys.count(k) > 0);
+        })));
+        eguiMod->set("wasKeyPressed", Value(std::make_shared<NativeMethodCallable>("wasKeyPressed", 1, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            std::string k = MemeUI::UiInputState::normalizeKeyName(a[0].deref().toString());
+            return Value(interp.uiSession.input.pressedKeys.count(k) > 0);
+        })));
+        eguiMod->set("wasKeyReleased", Value(std::make_shared<NativeMethodCallable>("wasKeyReleased", 1, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            std::string k = MemeUI::UiInputState::normalizeKeyName(a[0].deref().toString());
+            return Value(interp.uiSession.input.releasedKeys.count(k) > 0);
+        })));
+        eguiMod->set("setPointerLock", Value(std::make_shared<NativeMethodCallable>("setPointerLock", 1, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            bool on = a[0].deref().isTruthy();
+            interp.uiSession.input.pointerLocked = on;
+            if (interp.uiSession.setPointerLockHook) interp.uiSession.setPointerLockHook(on);
+            return Value(true);
+        })));
+        eguiMod->set("isPointerLocked", Value(std::make_shared<NativeMethodCallable>("isPointerLocked", 0, [](Interpreter &interp, const std::vector<Value> &) -> Value {
+            return Value(interp.uiSession.input.pointerLocked);
+        })));
+        eguiMod->set("mouseDeltaX", Value(std::make_shared<NativeMethodCallable>("mouseDeltaX", 0, [](Interpreter &interp, const std::vector<Value> &) -> Value {
+            return Value(interp.uiSession.input.mouseDeltaX);
+        })));
+        eguiMod->set("mouseDeltaY", Value(std::make_shared<NativeMethodCallable>("mouseDeltaY", 0, [](Interpreter &interp, const std::vector<Value> &) -> Value {
+            return Value(interp.uiSession.input.mouseDeltaY);
+        })));
+        eguiMod->set("mouseX", Value(std::make_shared<NativeMethodCallable>("mouseX", 0, [](Interpreter &interp, const std::vector<Value> &) -> Value {
+            return Value(static_cast<double>(interp.uiSession.input.pointerX));
+        })));
+        eguiMod->set("mouseY", Value(std::make_shared<NativeMethodCallable>("mouseY", 0, [](Interpreter &interp, const std::vector<Value> &) -> Value {
+            return Value(static_cast<double>(interp.uiSession.input.pointerY));
+        })));
+        eguiMod->set("isMouseDown", Value(std::make_shared<NativeMethodCallable>("isMouseDown", 0, 1, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            int b = a.empty() ? 0 : static_cast<int>(a[0].deref().asInt());
+            return Value(b >= 0 && b < 3 && interp.uiSession.input.mouseDown[b]);
+        })));
+        eguiMod->set("wasMousePressed", Value(std::make_shared<NativeMethodCallable>("wasMousePressed", 0, 1, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            int b = a.empty() ? 0 : static_cast<int>(a[0].deref().asInt());
+            return Value(b >= 0 && b < 3 && interp.uiSession.input.mousePressed[b]);
+        })));
+        eguiMod->set("wheelDelta", Value(std::make_shared<NativeMethodCallable>("wheelDelta", 0, [](Interpreter &interp, const std::vector<Value> &) -> Value {
+            return Value(static_cast<double>(interp.uiSession.input.wheelDeltaY));
+        })));
+        eguiMod->set("setGameTouchMode", Value(std::make_shared<NativeMethodCallable>("setGameTouchMode", 1, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            interp.uiSession.input.gameTouchMode = a[0].deref().isTruthy();
+            return Value(true);
+        })));
+        eguiMod->set("getTouches", Value(std::make_shared<NativeMethodCallable>("getTouches", 0, [](Interpreter &interp, const std::vector<Value> &) -> Value {
+            auto list = std::make_shared<MemeList>();
+            for (const auto &tp : interp.uiSession.input.touches) {
+                auto tm = std::make_shared<MemeMap>();
+                tm->set("id", Value(static_cast<long long>(tp.id)));
+                tm->set("x", Value(tp.x));
+                tm->set("y", Value(tp.y));
+                tm->set("dx", Value(tp.dx));
+                tm->set("dy", Value(tp.dy));
+                tm->set("phase", Value(tp.phase));
+                list->elements.push_back(Value(tm));
+            }
+            return Value(list);
+        })));
+        eguiMod->set("getGamepads", Value(std::make_shared<NativeMethodCallable>("getGamepads", 0, [](Interpreter &interp, const std::vector<Value> &) -> Value {
+            auto list = std::make_shared<MemeList>();
+            for (const auto &gp : interp.uiSession.input.gamepads) {
+                auto gm = std::make_shared<MemeMap>();
+                gm->set("id", Value(static_cast<long long>(gp.id)));
+                gm->set("connected", Value(gp.connected));
+                auto axesList = std::make_shared<MemeList>();
+                for (double ax : gp.axes) axesList->elements.push_back(Value(ax));
+                gm->set("axes", Value(axesList));
+                auto btnList = std::make_shared<MemeList>();
+                for (bool b : gp.buttons) btnList->elements.push_back(Value(b));
+                gm->set("buttons", Value(btnList));
+                list->elements.push_back(Value(gm));
+            }
+            return Value(list);
+        })));
+        eguiMod->set("setTargetFps", Value(std::make_shared<NativeMethodCallable>("setTargetFps", 1, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            int fps = std::clamp(static_cast<int>(toLongLong(a[0])), 0, 240);
+            interp.uiSession.targetFps = fps;
+            return Value(static_cast<long long>(fps));
+        })));
+        eguiMod->set("getTargetFps", Value(std::make_shared<NativeMethodCallable>("getTargetFps", 0, [](Interpreter &interp, const std::vector<Value> &) -> Value {
+            return Value(static_cast<long long>(interp.uiSession.targetFps));
         })));
 
         Value legacyShow = uim->entries["show"];
@@ -13036,11 +13392,31 @@ Interpreter::Interpreter(std::ostream &out, std::istream &in)
             s_eguiState->onRenderFrame = [&interp]() { interp.triggerUiRerender(); };
             s_eguiState->running = true;
             MemeUI::showNativeDesktopWindow(*s_eguiState);
+            auto lastFrameTime = std::chrono::steady_clock::now();
             while (s_eguiState->running && MemeUI::isNativeDesktopWindowOpen()) {
-                MemeUI::pumpNativeDesktopEvents(0.016);
-                interp.uiSession.tick(16.0);
+                int tfps = interp.uiSession.targetFps;
+                double targetSec = (tfps > 0) ? (1.0 / static_cast<double>(std::clamp(tfps, 1, 240))) : 0.016;
+                auto nowTime = std::chrono::steady_clock::now();
+                double elapsedSec = std::chrono::duration<double>(nowTime - lastFrameTime).count();
+                double waitSec = (tfps > 0) ? std::max(0.0, targetSec - elapsedSec) : 0.016;
+                MemeUI::pumpNativeDesktopEvents(waitSec);
+                if (!s_eguiState->running || !MemeUI::isNativeDesktopWindowOpen()) break;
+                nowTime = std::chrono::steady_clock::now();
+                elapsedSec = std::chrono::duration<double>(nowTime - lastFrameTime).count();
+                if (tfps > 0 && elapsedSec < targetSec - 0.0005) {
+                    continue;
+                }
+                double dtMs = std::clamp(elapsedSec * 1000.0, 1.0, 50.0);
+                lastFrameTime = nowTime;
+                interp.uiSession.tick(dtMs);
                 interp.triggerUiRerender();
             }
+            return Value(true);
+#elif defined(_WIN32) && !defined(MEME_NO_INTERP_DESKTOP)
+            MemeUI::runWindowsNativeApp(title, interp.uiSession, static_cast<int>(vw), static_cast<int>(vh), [&interp]() { interp.triggerUiRerender(); });
+            return Value(true);
+#elif defined(__linux__) && !defined(__ANDROID__) && !defined(MEME_NO_INTERP_DESKTOP)
+            MemeUI::runLinuxNativeApp(title, interp.uiSession, static_cast<int>(vw), static_cast<int>(vh), [&interp]() { interp.triggerUiRerender(); });
             return Value(true);
 #else
             return Value(false);
@@ -15223,6 +15599,285 @@ Value Interpreter::evaluate(const Expr *expr)
         return val;
     }
 
+    // Compound Assignment: `x |= rhs`, `arr[i] += rhs`, `obj.f &= rhs`, `*p ^= rhs`, `Ns::v <<= rhs`
+    if (auto *ca = dynamic_cast<const CompoundAssignExpr *>(expr))
+    {
+        auto applyCompound = [&](const Value &lhsRaw, const Value &rhsRaw) -> Value {
+            Value dl = lhsRaw.deref();
+            Value dr = rhsRaw.deref();
+            auto tryDunder = [&](const char *m1, const char *m2) -> std::pair<bool, Value> {
+                if (dl.isInstance()) {
+                    auto inst = dl.getInstance();
+                    if (inst && inst->getClass()) {
+                        auto method = inst->getClass()->findMethod(m1);
+                        if (!method && m2) method = inst->getClass()->findMethod(m2);
+                        if (method) {
+                            BoundMethod bound(inst, method);
+                            return {true, bound.call(*this, {dr})};
+                        }
+                    }
+                }
+                return {false, Value()};
+            };
+            switch (ca->op.type)
+            {
+            case TokenType::PLUS_ASSIGN: {
+                auto [ok, v] = tryDunder("__jod__", "__add__");
+                if (ok) return v;
+                if (std::holds_alternative<std::string>(dl.data) || std::holds_alternative<std::string>(dr.data)) {
+                    return Value(stringify(dl) + stringify(dr));
+                }
+                return add(dl, dr);
+            }
+            case TokenType::MINUS_ASSIGN: {
+                auto [ok, v] = tryDunder("__ghata__", "__sub__");
+                if (ok) return v;
+                return subtract(dl, dr);
+            }
+            case TokenType::MUL_ASSIGN: {
+                auto [ok, v] = tryDunder("__guna__", "__mul__");
+                if (ok) return v;
+                return multiply(dl, dr);
+            }
+            case TokenType::DIV_ASSIGN: {
+                auto [ok, v] = tryDunder("__bhaag__", "__truediv__");
+                if (ok) return v;
+                return divide(dl, dr);
+            }
+            case TokenType::MOD_ASSIGN: {
+                auto [ok, v] = tryDunder("__bacha__", "__mod__");
+                if (ok) return v;
+                return modulo(dl, dr);
+            }
+            case TokenType::BIT_AND_ASSIGN: {
+                auto [ok, v] = tryDunder("__band__", "__and__");
+                if (ok) return v;
+                return bitwiseAnd(dl, dr);
+            }
+            case TokenType::BIT_OR_ASSIGN: {
+                auto [ok, v] = tryDunder("__bor__", "__or__");
+                if (ok) return v;
+                return bitwiseOr(dl, dr);
+            }
+            case TokenType::BIT_XOR_ASSIGN: {
+                auto [ok, v] = tryDunder("__bxor__", "__xor__");
+                if (ok) return v;
+                return bitwiseXor(dl, dr);
+            }
+            case TokenType::SHL_ASSIGN: {
+                auto [ok, v] = tryDunder("__bshl__", "__lshift__");
+                if (ok) return v;
+                return shiftLeft(dl, dr);
+            }
+            case TokenType::SHR_ASSIGN: {
+                auto [ok, v] = tryDunder("__bshr__", "__rshift__");
+                if (ok) return v;
+                return shiftRight(dl, dr);
+            }
+            default:
+                throw std::runtime_error("Ye kaisa compound operator ghusa diya: " + ca->op.value);
+            }
+        };
+
+        auto preserveIntWidth = [](const Value &origDeref, Value res) -> Value {
+            if (!origDeref.isChar() && origDeref.isInteger() && !res.isChar() && res.isInteger()) {
+                if (origDeref.isByte()) return Value(static_cast<uint8_t>(res.asInt() & 0xFF));
+                if (origDeref.isInt32()) return Value(static_cast<int>(res.asInt()));
+            }
+            return res;
+        };
+
+        if (auto *ident = dynamic_cast<const IdentifierExpr *>(ca->target.get()))
+        {
+            VariableSlot *slot = environment->findSlot(ident->name);
+            if (!slot)
+            {
+                throw std::runtime_error(
+                    "Rasode mein kaun tha?! Ye '" + ident->name + "' bina bataye kahan se aaya? Pehle 'pakad " + ident->name + ";' se declare kar!");
+            }
+            Value cur = environment->get(ident->name);
+            Value curDeref = cur.deref();
+            Value rhs = evaluate(ca->value.get());
+            Value res = preserveIntWidth(curDeref, applyCompound(curDeref, rhs));
+            environment->assignToSlot(slot, res, ident->name);
+            return res;
+        }
+
+        if (auto *ix = dynamic_cast<const IndexExpr *>(ca->target.get()))
+        {
+            Value target = evaluate(ix->target.get()).deref();
+            Value idxVal = evaluate(ix->index.get()).deref();
+            Value rhs = evaluate(ca->value.get());
+
+            if (target.isInstance())
+            {
+                auto inst = target.getInstance();
+                if (inst && inst->getClass())
+                {
+                    auto getM = inst->getClass()->findMethod("__la__");
+                    if (!getM) getM = inst->getClass()->findMethod("__khol__");
+                    if (!getM) getM = inst->getClass()->findMethod("__padh__");
+                    if (!getM) getM = inst->getClass()->findMethod("__getitem__");
+                    auto setM = inst->getClass()->findMethod("__daal__");
+                    if (!setM) setM = inst->getClass()->findMethod("__rakh__");
+                    if (!setM) setM = inst->getClass()->findMethod("__khol__");
+                    if (!setM) setM = inst->getClass()->findMethod("__setitem__");
+                    if (getM && setM)
+                    {
+                        Value cur = BoundMethod(inst, getM).call(*this, {idxVal});
+                        Value res = applyCompound(cur, rhs);
+                        BoundMethod(inst, setM).call(*this, {idxVal, res});
+                        return res;
+                    }
+                }
+            }
+            if (target.isList())
+            {
+                auto list = target.getList();
+                long long sz = list ? static_cast<long long>(list->elements.size()) : 0;
+                if (!idxVal.isNumeric()) throw std::runtime_error("Array index number hona chahiye, ye kya diya: " + idxVal.typeName());
+                long long idx = idxVal.asInt();
+                long long origIdx = idx;
+                if (idx < 0) idx += sz;
+                if (idx < 0 || idx >= sz)
+                    throw std::runtime_error("Aukaat ke bahar! Index " + std::to_string(origIdx) + " maang rahe ho par size sirf " + std::to_string(sz) + " hai!");
+                Value curDeref = list->elements[idx].deref();
+                Value res = preserveIntWidth(curDeref, applyCompound(curDeref, rhs));
+                list->elements[idx] = res;
+                return res;
+            }
+            if (target.isMap())
+            {
+                auto map = target.getMap();
+                std::string key = idxVal.toString();
+                Value cur = (map && map->has(key)) ? map->get(key) : Value(std::monostate{});
+                Value curDeref = cur.deref();
+                Value res = preserveIntWidth(curDeref, applyCompound(curDeref, rhs));
+                if (map) map->set(key, res);
+                return res;
+            }
+            if (target.isBytes())
+            {
+                auto bytes = target.getBytes();
+                long long sz = bytes ? static_cast<long long>(bytes->data.size()) : 0;
+                if (!idxVal.isNumeric()) throw std::runtime_error("Bytes index number hona chahiye, ye kya diya: " + idxVal.typeName());
+                long long idx = idxVal.asInt();
+                long long origIdx = idx;
+                if (idx < 0) idx += sz;
+                if (idx < 0 || idx >= sz)
+                    throw std::runtime_error("Aukaat ke bahar! Index " + std::to_string(origIdx) + " maang rahe ho par bytes length sirf " + std::to_string(sz) + " hai!");
+                Value cur(bytes->data[idx]);
+                Value res = applyCompound(cur, rhs);
+                if (!res.isNumeric()) throw std::runtime_error("Byte value number honi chahiye (0-255)!");
+                uint8_t byteVal = static_cast<uint8_t>(res.asInt() & 0xFF);
+                bytes->data[idx] = byteVal;
+                return Value(byteVal);
+            }
+            throw std::runtime_error("Ye kya bawasir hai? '" + target.typeName() + "' ke andar '[]' pe compound assign nahi ho sakta!");
+        }
+
+        if (auto *g = dynamic_cast<const GetExpr *>(ca->target.get()))
+        {
+            Value objVal = evaluate(g->object.get());
+            if (objVal.isReference())
+            {
+                const auto &ref = objVal.getReference();
+                if (!ref.isMutable)
+                    throw std::runtime_error("Doglapan! '" + ref.varName + "' abhi udhaar (borrowed) pe hai, isko modify nahi kar sakte!");
+                objVal = objVal.deref();
+            }
+            else if (auto *objIdent = dynamic_cast<const IdentifierExpr *>(g->object.get()))
+            {
+                VariableSlot *slot = environment->findSlot(objIdent->name);
+                if (slot && (slot->sharedBorrows > 0 || slot->hasExclusiveBorrow))
+                    throw std::runtime_error("Doglapan! '" + objIdent->name + "' abhi udhaar (borrowed) pe hai, isko modify nahi kar sakte!");
+            }
+
+            if (objVal.isMap())
+            {
+                auto mp = objVal.getMap();
+                Value cur = mp->has(g->name) ? mp->get(g->name) : Value(std::monostate{});
+                Value curDeref = cur.deref();
+                Value rhs = evaluate(ca->value.get());
+                Value res = preserveIntWidth(curDeref, applyCompound(curDeref, rhs));
+                mp->set(g->name, res);
+                return res;
+            }
+            if (std::holds_alternative<std::shared_ptr<Instance>>(objVal.data))
+            {
+                auto inst = std::get<std::shared_ptr<Instance>>(objVal.data);
+                if (!inst) throw std::runtime_error("Object 'nalla' (null) hai! Hawa mein property set nahi hoti.");
+                Value cur = inst->get(g->name);
+                Value curDeref = cur.deref();
+                Value rhs = evaluate(ca->value.get());
+                Value res = preserveIntWidth(curDeref, applyCompound(curDeref, rhs));
+                inst->set(g->name, res);
+                return res;
+            }
+            throw std::runtime_error("Zabardasti hai kya? '" + objVal.toString() + "' (" + objVal.typeName() + ") koi object nahi hai!");
+        }
+
+        if (auto *deref = dynamic_cast<const DerefExpr *>(ca->target.get()))
+        {
+            Value ptrVal = evaluate(deref->operand.get());
+            if (ptrVal.isNil() || ptrVal.isNull())
+                throw std::runtime_error("Chuna laga diya! Null pointer dereference!");
+            if (ptrVal.isReference()) ptrVal = ptrVal.deref();
+            if (!ptrVal.isPointer())
+                throw std::runtime_error("Aukaat ke bahar! Deref compound assignment sirf pointer pe chal sakti hai!");
+            auto ptr = ptrVal.asPointer();
+            if (!ptr || ptr->isNull())
+                throw std::runtime_error("Chuna laga diya! Null pointer dereference!");
+            if (!ptr->isMut)
+                throw std::runtime_error("Doglapan! Constant pointer (atal/const) ke target ko modify nahi kar sakte!");
+
+            Value cur;
+            if (ptr->customGetter) cur = ptr->customGetter();
+            else if (ptr->instance && !ptr->fieldName.empty()) cur = ptr->instance->get(ptr->fieldName);
+            else if (ptr->env && !ptr->varName.empty()) {
+                VariableSlot *slot = ptr->env->findSlot(ptr->varName);
+                if (!slot) throw std::runtime_error("Chuna laga diya! Pointer target exist nahi karta!");
+                if (slot->isConst) throw std::runtime_error("Shanti gadadhari Bheem! Constant / atal variable '" + ptr->varName + "' ko modify nahi kar sakte!");
+                cur = slot->value;
+            } else if (ptr->rawAddress) cur = *ptr->rawAddress;
+
+            Value curDeref = cur.deref();
+            Value rhs = evaluate(ca->value.get());
+            Value res = preserveIntWidth(curDeref, applyCompound(curDeref, rhs));
+
+            if (ptr->customSetter) { ptr->customSetter(res); return res; }
+            if (ptr->instance && !ptr->fieldName.empty()) { ptr->instance->set(ptr->fieldName, res); return res; }
+            if (ptr->env && !ptr->varName.empty()) {
+                VariableSlot *slot = ptr->env->findSlot(ptr->varName);
+                if (!slot) throw std::runtime_error("Chuna laga diya! Pointer target exist nahi karta!");
+                if (slot->isConst) throw std::runtime_error("Shanti gadadhari Bheem! Constant / atal variable '" + ptr->varName + "' ko modify nahi kar sakte!");
+                slot->value = res;
+                slot->isMoved = false;
+                return res;
+            }
+            if (ptr->rawAddress) { *ptr->rawAddress = res; return res; }
+            throw std::runtime_error("Chuna laga diya! Invalid pointer compound assignment!");
+        }
+
+        if (auto *sa = dynamic_cast<const ScopedAccessExpr *>(ca->target.get()))
+        {
+            Value scopeVal = evaluate(sa->scope.get()).deref();
+            if (scopeVal.isMap())
+            {
+                auto mapPtr = scopeVal.getMap();
+                Value cur = mapPtr->has(sa->member) ? mapPtr->entries[sa->member] : Value(std::monostate{});
+                Value curDeref = cur.deref();
+                Value rhs = evaluate(ca->value.get());
+                Value res = preserveIntWidth(curDeref, applyCompound(curDeref, rhs));
+                mapPtr->set(sa->member, res);
+                return res;
+            }
+            throw std::runtime_error("Mohalla ya scope galat hai! '" + sa->member + "' assign nahi kar sakte.");
+        }
+
+        throw std::runtime_error("Invalid target for compound assignment!");
+    }
+
 
     // Binary expression
     if (auto *e = dynamic_cast<const BinaryExpr *>(expr))
@@ -15290,6 +15945,22 @@ Value Interpreter::evaluate(const Expr *expr)
                     throw std::runtime_error("0 se modulo (%) karne chale ho? Maths teacher ko heart attack aa jayega!");
                 }
                 return Value(lval % rval);
+            }
+            case TokenType::BIT_AND:
+                return Value(lval & rval);
+            case TokenType::BIT_OR:
+                return Value(lval | rval);
+            case TokenType::BIT_XOR:
+                return Value(lval ^ rval);
+            case TokenType::SHL: {
+                if (rval < 0) throw std::runtime_error("Bitwise '<<' mein negative shift allowed nahi hai!");
+                if (rval >= 64) return Value(static_cast<long long>(0));
+                return Value(static_cast<long long>(static_cast<uint64_t>(lval) << rval));
+            }
+            case TokenType::SHR: {
+                if (rval < 0) throw std::runtime_error("Bitwise '>>' mein negative shift allowed nahi hai!");
+                if (rval >= 64) return Value(lval < 0 ? static_cast<long long>(-1) : static_cast<long long>(0));
+                return Value(static_cast<long long>(lval >> rval));
             }
             case TokenType::LESS_THAN:
                 return Value(lval < rval);
@@ -15561,6 +16232,76 @@ Value Interpreter::evaluate(const Expr *expr)
                 }
             }
             return greaterThanEqual(dl, dr);
+        }
+        if (e->op.type == TokenType::BIT_AND)
+        {
+            if (dl.isInstance())
+            {
+                auto method = dl.getInstance()->getClass()->findMethod("__band__");
+                if (!method) method = dl.getInstance()->getClass()->findMethod("__and__");
+                if (method)
+                {
+                    BoundMethod bound(dl.getInstance(), method);
+                    return bound.call(*this, {dr});
+                }
+            }
+            return bitwiseAnd(dl, dr);
+        }
+        if (e->op.type == TokenType::BIT_OR)
+        {
+            if (dl.isInstance())
+            {
+                auto method = dl.getInstance()->getClass()->findMethod("__bor__");
+                if (!method) method = dl.getInstance()->getClass()->findMethod("__or__");
+                if (method)
+                {
+                    BoundMethod bound(dl.getInstance(), method);
+                    return bound.call(*this, {dr});
+                }
+            }
+            return bitwiseOr(dl, dr);
+        }
+        if (e->op.type == TokenType::BIT_XOR)
+        {
+            if (dl.isInstance())
+            {
+                auto method = dl.getInstance()->getClass()->findMethod("__bxor__");
+                if (!method) method = dl.getInstance()->getClass()->findMethod("__xor__");
+                if (method)
+                {
+                    BoundMethod bound(dl.getInstance(), method);
+                    return bound.call(*this, {dr});
+                }
+            }
+            return bitwiseXor(dl, dr);
+        }
+        if (e->op.type == TokenType::SHL)
+        {
+            if (dl.isInstance())
+            {
+                auto method = dl.getInstance()->getClass()->findMethod("__bshl__");
+                if (!method) method = dl.getInstance()->getClass()->findMethod("__lshift__");
+                if (method)
+                {
+                    BoundMethod bound(dl.getInstance(), method);
+                    return bound.call(*this, {dr});
+                }
+            }
+            return shiftLeft(dl, dr);
+        }
+        if (e->op.type == TokenType::SHR)
+        {
+            if (dl.isInstance())
+            {
+                auto method = dl.getInstance()->getClass()->findMethod("__bshr__");
+                if (!method) method = dl.getInstance()->getClass()->findMethod("__rshift__");
+                if (method)
+                {
+                    BoundMethod bound(dl.getInstance(), method);
+                    return bound.call(*this, {dr});
+                }
+            }
+            return shiftRight(dl, dr);
         }
 
         throw std::runtime_error("Ye kaisa operator ghusa diya: " + e->op.value);
@@ -16160,11 +16901,23 @@ Value Interpreter::evaluate(const Expr *expr)
                     return bound.call(*this, {});
                 }
             }
+            if (e->op.type == TokenType::BIT_NOT)
+            {
+                auto method = inst->getClass()->findMethod("__bnot__");
+                if (!method) method = inst->getClass()->findMethod("__invert__");
+                if (method)
+                {
+                    BoundMethod bound(inst, method);
+                    return bound.call(*this, {});
+                }
+            }
         }
         if (e->op.type == TokenType::MINUS)
             return negate(operand);
         if (e->op.type == TokenType::NOT)
             return logicalNot(operand);
+        if (e->op.type == TokenType::BIT_NOT)
+            return bitwiseNot(operand);
 
         throw std::runtime_error("Ye operator '" + e->op.value + "' unary mein nahi chalta!");
     }

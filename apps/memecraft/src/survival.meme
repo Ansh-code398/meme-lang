@@ -1,0 +1,737 @@
+// apps/memecraft/src/survival.meme
+// Inventory, Tool Durability, Chest Storage, 2x2 & 3x3 Crafting Recipes, Furnace Smelting, & Animated Multi-Part Voxel Mobs
+
+import "egui";
+import "math";
+import "./blocks.meme" as blocks;
+import "./noise.meme" as noise;
+import "./world.meme" as world;
+import "./mesher.meme" as mesher;
+
+fn makeSlot(id, count, dur) {
+    let d = dur;
+    if (d < 0) {
+        d = (id > 0 && count > 0) ? blocks.getToolMaxDurability(id) : 0;
+    }
+    return {"id": id, "count": count, "dur": d};
+}
+
+fn getSlotDur(slot) {
+    let id = slot["id"];
+    if (id <= 0 || slot["count"] <= 0) { return 0; }
+    let maxD = blocks.getToolMaxDurability(id);
+    if (maxD <= 0) { return 0; }
+    if (slot.has("dur") && slot["dur"] > 0) {
+        return slot["dur"];
+    }
+    return maxD;
+}
+
+fn createInventory(isCreative) {
+    let inv = [];
+    for i in 0..36 {
+        inv.push(makeSlot(0, 0, 0));
+    }
+    if (isCreative) {
+        let cats = blocks.getCreativeCatalog();
+        for s in 0..9 {
+            inv[s] = makeSlot(cats[s], 64, 0);
+        }
+    } else {
+        inv[0] = makeSlot(blocks.ITEM_WOOD_PICK, 1, -1);
+        inv[1] = makeSlot(blocks.ITEM_WOOD_AXE, 1, -1);
+        inv[2] = makeSlot(blocks.BLOCK_TORCH, 8, 0);
+        inv[3] = makeSlot(blocks.BLOCK_OAK_PLANKS, 12, 0);
+        inv[4] = makeSlot(blocks.ITEM_APPLE, 4, 0);
+    }
+    return inv;
+}
+
+fn createCraftGrid() {
+    let g = [];
+    for i in 0..9 {
+        g.push(makeSlot(0, 0, 0));
+    }
+    return g;
+}
+
+fn createChestInv() {
+    let c = [];
+    for i in 0..27 {
+        c.push(makeSlot(0, 0, 0));
+    }
+    return c;
+}
+
+fn chestKey(bx, by, bz) {
+    return string(bx) + "," + string(by) + "," + string(bz);
+}
+
+fn getOrCreateChest(chestsMap, bx, by, bz) {
+    let ck = chestKey(bx, by, bz);
+    if (!chestsMap.has(ck) || chestsMap[ck] == nalla || chestsMap[ck].length() < 27) {
+        chestsMap[ck] = createChestInv();
+    }
+    return chestsMap[ck];
+}
+
+fn countItem(inv, itemId) {
+    let total = 0;
+    for i in 0..36 {
+        if (inv[i]["id"] == itemId) {
+            total = total + inv[i]["count"];
+        }
+    }
+    return total;
+}
+
+fn giveItemWithDur(inv, itemId, amount, dur) {
+    if (itemId <= 0 || amount <= 0) { return 0; }
+    let rem = amount;
+    let isTool = blocks.getToolType(itemId) != 0;
+    let slotCount = inv.length();
+    if (!isTool) {
+        for i in 0..slotCount {
+            if (inv[i]["id"] == itemId && inv[i]["count"] < 64) {
+                let space = 64 - inv[i]["count"];
+                let add = (rem < space) ? rem : space;
+                inv[i]["count"] = inv[i]["count"] + add;
+                rem = rem - add;
+                if (rem <= 0) { return amount; }
+            }
+        }
+    }
+    for i in 0..slotCount {
+        if (inv[i]["id"] == 0 || inv[i]["count"] <= 0) {
+            let add = isTool ? 1 : ((rem < 64) ? rem : 64);
+            inv[i]["id"] = itemId;
+            inv[i]["count"] = add;
+            let setDur = isTool ? ((dur > 0) ? dur : blocks.getToolMaxDurability(itemId)) : 0;
+            inv[i]["dur"] = setDur;
+            rem = rem - add;
+            if (rem <= 0) { return amount; }
+        }
+    }
+    return amount - rem;
+}
+
+fn giveItem(inv, itemId, amount) {
+    return giveItemWithDur(inv, itemId, amount, -1);
+}
+
+fn consumeItem(inv, itemId, amount) {
+    if (countItem(inv, itemId) < amount) { return jhooth; }
+    let rem = amount;
+    for i in 0..36 {
+        if (inv[i]["id"] == itemId && inv[i]["count"] > 0) {
+            let take = (inv[i]["count"] < rem) ? inv[i]["count"] : rem;
+            inv[i]["count"] = inv[i]["count"] - take;
+            if (inv[i]["count"] <= 0) {
+                inv[i]["id"] = 0;
+                inv[i]["count"] = 0;
+                inv[i]["dur"] = 0;
+            }
+            rem = rem - take;
+            if (rem <= 0) { return sach; }
+        }
+    }
+    return sach;
+}
+
+fn consumeSlotOne(inv, slotIdx) {
+    if (slotIdx < 0 || slotIdx >= inv.length()) { return; }
+    if (inv[slotIdx]["count"] > 0) {
+        inv[slotIdx]["count"] = inv[slotIdx]["count"] - 1;
+        if (inv[slotIdx]["count"] <= 0) {
+            inv[slotIdx]["id"] = 0;
+            inv[slotIdx]["count"] = 0;
+            inv[slotIdx]["dur"] = 0;
+        }
+    }
+}
+
+fn damageToolSlot(inv, slotIdx, dmg) {
+    if (slotIdx < 0 || slotIdx >= inv.length() || dmg <= 0) { return jhooth; }
+    let slot = inv[slotIdx];
+    let id = slot["id"];
+    if (id <= 0 || slot["count"] <= 0) { return jhooth; }
+    let maxD = blocks.getToolMaxDurability(id);
+    if (maxD <= 0) { return jhooth; }
+    let curD = getSlotDur(slot) - dmg;
+    if (curD <= 0) {
+        slot["id"] = 0;
+        slot["count"] = 0;
+        slot["dur"] = 0;
+        return sach;
+    }
+    slot["dur"] = curD;
+    return jhooth;
+}
+
+// Minecraft-authentic left/right click slot manipulation with durability preservation
+fn clickSlot(slot, cursor, isRight) {
+    let sid = slot["id"];
+    let sc = slot["count"];
+    let sd = getSlotDur(slot);
+    let cid = cursor["id"];
+    let cc = cursor["count"];
+    let cd = getSlotDur(cursor);
+    let isToolS = blocks.getToolType(sid) != 0;
+    let isToolC = blocks.getToolType(cid) != 0;
+
+    if (!isRight) {
+        if (cid == 0 || cc <= 0) {
+            if (sid > 0 && sc > 0) {
+                cursor["id"] = sid;
+                cursor["count"] = sc;
+                cursor["dur"] = sd;
+                slot["id"] = 0;
+                slot["count"] = 0;
+                slot["dur"] = 0;
+            }
+            return;
+        }
+        if (sid == 0 || sc <= 0) {
+            slot["id"] = cid;
+            slot["count"] = cc;
+            slot["dur"] = cd;
+            cursor["id"] = 0;
+            cursor["count"] = 0;
+            cursor["dur"] = 0;
+            return;
+        }
+        if (sid == cid && !isToolS && sc < 64) {
+            let add = math.min(64 - sc, cc);
+            slot["count"] = sc + add;
+            cursor["count"] = cc - add;
+            if (cursor["count"] <= 0) {
+                cursor["id"] = 0;
+                cursor["count"] = 0;
+                cursor["dur"] = 0;
+            }
+            return;
+        }
+        // Swap
+        slot["id"] = cid;
+        slot["count"] = cc;
+        slot["dur"] = cd;
+        cursor["id"] = sid;
+        cursor["count"] = sc;
+        cursor["dur"] = sd;
+    } else {
+        if (cid == 0 || cc <= 0) {
+            if (sid > 0 && sc > 0) {
+                let half = math.floor((sc + 1) / 2);
+                cursor["id"] = sid;
+                cursor["count"] = half;
+                cursor["dur"] = sd;
+                slot["count"] = sc - half;
+                if (slot["count"] <= 0) {
+                    slot["id"] = 0;
+                    slot["count"] = 0;
+                    slot["dur"] = 0;
+                }
+            }
+            return;
+        }
+        if (sid == 0 || sc <= 0) {
+            slot["id"] = cid;
+            slot["count"] = 1;
+            slot["dur"] = cd;
+            cursor["count"] = cc - 1;
+            if (cursor["count"] <= 0) {
+                cursor["id"] = 0;
+                cursor["count"] = 0;
+                cursor["dur"] = 0;
+            }
+            return;
+        }
+        if (sid == cid && !isToolC && sc < 64) {
+            slot["count"] = sc + 1;
+            cursor["count"] = cc - 1;
+            if (cursor["count"] <= 0) {
+                cursor["id"] = 0;
+                cursor["count"] = 0;
+                cursor["dur"] = 0;
+            }
+        }
+    }
+}
+
+fn clickChestSlot(chestInv, inv, slotIdx, isChestSlot, cursor, isRight) {
+    if (isChestSlot) {
+        if (slotIdx < 0 || slotIdx >= 27) { return; }
+        clickSlot(chestInv[slotIdx], cursor, isRight);
+    } else {
+        if (slotIdx < 0 || slotIdx >= 36) { return; }
+        clickSlot(inv[slotIdx], cursor, isRight);
+    }
+}
+
+fn returnGridToInv(grid, inv) {
+    for i in 0..9 {
+        if (grid[i]["id"] > 0 && grid[i]["count"] > 0) {
+            giveItemWithDur(inv, grid[i]["id"], grid[i]["count"], getSlotDur(grid[i]));
+            grid[i]["id"] = 0;
+            grid[i]["count"] = 0;
+            grid[i]["dur"] = 0;
+        }
+    }
+}
+
+fn getRecipes() {
+    return [
+        {"name": "Oak Planks",     "table": jhooth, "reqs": [[blocks.BLOCK_OAK_LOG, 1]], "outId": blocks.BLOCK_OAK_PLANKS, "outCount": 4},
+        {"name": "Sticks",         "table": jhooth, "reqs": [[blocks.BLOCK_OAK_PLANKS, 2]], "outId": blocks.ITEM_STICK, "outCount": 4},
+        {"name": "Crafting Table", "table": jhooth, "reqs": [[blocks.BLOCK_OAK_PLANKS, 4]], "outId": blocks.BLOCK_CRAFTING_TABLE, "outCount": 1},
+        {"name": "Torches",        "table": jhooth, "reqs": [[blocks.ITEM_STICK, 1], [blocks.ITEM_COAL, 1]], "outId": blocks.BLOCK_TORCH, "outCount": 4},
+        {"name": "Chest",          "table": sach,   "reqs": [[blocks.BLOCK_OAK_PLANKS, 8]], "outId": blocks.BLOCK_CHEST, "outCount": 1},
+        {"name": "Furnace",        "table": sach,   "reqs": [[blocks.BLOCK_COBBLESTONE, 8]], "outId": blocks.BLOCK_FURNACE, "outCount": 1},
+        {"name": "TNT",            "table": sach,   "reqs": [[blocks.BLOCK_SAND, 4], [blocks.ITEM_COAL, 5]], "outId": blocks.BLOCK_TNT, "outCount": 1},
+        {"name": "Oak Door",       "table": sach,   "reqs": [[blocks.BLOCK_OAK_PLANKS, 6]], "outId": blocks.BLOCK_DOOR_CLOSED, "outCount": 3},
+        {"name": "Ladder",         "table": sach,   "reqs": [[blocks.ITEM_STICK, 7]], "outId": blocks.BLOCK_LADDER, "outCount": 3},
+        {"name": "Oak Slab",       "table": sach,   "reqs": [[blocks.BLOCK_OAK_PLANKS, 3]], "outId": blocks.BLOCK_OAK_SLAB, "outCount": 6},
+        {"name": "Oak Stairs",     "table": sach,   "reqs": [[blocks.BLOCK_OAK_PLANKS, 6]], "outId": blocks.BLOCK_OAK_STAIRS, "outCount": 4},
+        {"name": "Wood Pickaxe",   "table": sach,   "reqs": [[blocks.BLOCK_OAK_PLANKS, 3], [blocks.ITEM_STICK, 2]], "outId": blocks.ITEM_WOOD_PICK, "outCount": 1},
+        {"name": "Wood Axe",       "table": sach,   "reqs": [[blocks.BLOCK_OAK_PLANKS, 3], [blocks.ITEM_STICK, 2]], "outId": blocks.ITEM_WOOD_AXE, "outCount": 1},
+        {"name": "Wood Shovel",    "table": sach,   "reqs": [[blocks.BLOCK_OAK_PLANKS, 1], [blocks.ITEM_STICK, 2]], "outId": blocks.ITEM_WOOD_SHOVEL, "outCount": 1},
+        {"name": "Wood Sword",     "table": sach,   "reqs": [[blocks.BLOCK_OAK_PLANKS, 2], [blocks.ITEM_STICK, 1]], "outId": blocks.ITEM_WOOD_SWORD, "outCount": 1},
+        {"name": "Stone Pickaxe",  "table": sach,   "reqs": [[blocks.BLOCK_COBBLESTONE, 3], [blocks.ITEM_STICK, 2]], "outId": blocks.ITEM_STONE_PICK, "outCount": 1},
+        {"name": "Stone Sword",    "table": sach,   "reqs": [[blocks.BLOCK_COBBLESTONE, 2], [blocks.ITEM_STICK, 1]], "outId": blocks.ITEM_STONE_SWORD, "outCount": 1},
+        {"name": "Iron Pickaxe",   "table": sach,   "reqs": [[blocks.ITEM_IRON_INGOT, 3], [blocks.ITEM_STICK, 2]], "outId": blocks.ITEM_IRON_PICK, "outCount": 1},
+        {"name": "Iron Sword",     "table": sach,   "reqs": [[blocks.ITEM_IRON_INGOT, 2], [blocks.ITEM_STICK, 1]], "outId": blocks.ITEM_IRON_SWORD, "outCount": 1},
+        {"name": "Brick Block",    "table": jhooth, "reqs": [[blocks.BLOCK_CLAY, 4]], "outId": blocks.BLOCK_BRICK, "outCount": 1},
+        {"name": "Sandstone",      "table": jhooth, "reqs": [[blocks.BLOCK_SAND, 4]], "outId": blocks.BLOCK_SANDSTONE, "outCount": 1}
+    ];
+}
+
+fn canCraft(inv, recipe, hasTable) {
+    if (recipe["table"] && !hasTable) { return jhooth; }
+    let reqs = recipe["reqs"];
+    for i in 0..reqs.length() {
+        let r = reqs[i];
+        if (countItem(inv, r[0]) < r[1]) {
+            return jhooth;
+        }
+    }
+    return sach;
+}
+
+fn doCraft(inv, recipe, hasTable) {
+    if (!canCraft(inv, recipe, hasTable)) { return jhooth; }
+    let reqs = recipe["reqs"];
+    for i in 0..reqs.length() {
+        consumeItem(inv, reqs[i][0], reqs[i][1]);
+    }
+    giveItem(inv, recipe["outId"], recipe["outCount"]);
+    return sach;
+}
+
+fn isStairShape(grid) {
+    let p = blocks.BLOCK_OAK_PLANKS;
+    let r0 = (grid[0]["id"] == p ? 1 : 0) + (grid[1]["id"] == p ? 1 : 0) + (grid[2]["id"] == p ? 1 : 0);
+    let r1 = (grid[3]["id"] == p ? 1 : 0) + (grid[4]["id"] == p ? 1 : 0) + (grid[5]["id"] == p ? 1 : 0);
+    let r2 = (grid[6]["id"] == p ? 1 : 0) + (grid[7]["id"] == p ? 1 : 0) + (grid[8]["id"] == p ? 1 : 0);
+    return r0 == 1 && r1 == 2 && r2 == 3;
+}
+
+fn isAxeShape(grid) {
+    let p = blocks.BLOCK_OAK_PLANKS;
+    let r0 = (grid[0]["id"] == p ? 1 : 0) + (grid[1]["id"] == p ? 1 : 0) + (grid[2]["id"] == p ? 1 : 0);
+    return r0 == 2;
+}
+
+// Match items placed interactively in 2x2 (indices 0,1,3,4) or 3x3 (0..8) crafting grid
+fn matchCraftGrid(grid, isTable) {
+    let slots = isTable ? [0,1,2,3,4,5,6,7,8] : [0,1,3,4];
+    let counts = {};
+    let totalItems = 0;
+    for si in 0..slots.length() {
+        let s = grid[slots[si]];
+        if (s["id"] > 0 && s["count"] > 0) {
+            let k = string(s["id"]);
+            counts[k] = (counts.has(k) ? counts[k] : 0) + s["count"];
+            totalItems = totalItems + s["count"];
+        }
+    }
+    if (totalItems == 0) { return nalla; }
+
+    let recipes = getRecipes();
+    let stairPref = isTable && isStairShape(grid);
+    let axePref = isTable && isAxeShape(grid);
+    let fallback = nalla;
+    for ri in 0..recipes.length() {
+        let rec = recipes[ri];
+        if (rec["table"] && !isTable) { continue; }
+        let reqs = rec["reqs"];
+        let reqTotal = 0;
+        let ok = sach;
+        for q in 0..reqs.length() {
+            let rk = string(reqs[q][0]);
+            let need = reqs[q][1];
+            reqTotal = reqTotal + need;
+            if (!counts.has(rk) || counts[rk] < need) {
+                ok = jhooth;
+            }
+        }
+        if (ok && totalItems == reqTotal) {
+            if (rec["outId"] == blocks.BLOCK_OAK_STAIRS && !stairPref) {
+                if (fallback == nalla) { fallback = rec; }
+                continue;
+            }
+            if (rec["outId"] == blocks.BLOCK_DOOR_CLOSED && stairPref) {
+                if (fallback == nalla) { fallback = rec; }
+                continue;
+            }
+            if (rec["outId"] == blocks.ITEM_WOOD_AXE && !axePref) {
+                if (fallback == nalla) { fallback = rec; }
+                continue;
+            }
+            if (rec["outId"] == blocks.ITEM_WOOD_PICK && axePref) {
+                if (fallback == nalla) { fallback = rec; }
+                continue;
+            }
+            return rec;
+        }
+    }
+    return fallback;
+}
+
+fn consumeCraftGrid(grid, isTable, rec) {
+    let slots = isTable ? [0,1,2,3,4,5,6,7,8] : [0,1,3,4];
+    let reqs = rec["reqs"];
+    for q in 0..reqs.length() {
+        let tid = reqs[q][0];
+        let rem = reqs[q][1];
+        for si in 0..slots.length() {
+            let s = grid[slots[si]];
+            if (s["id"] == tid && s["count"] > 0 && rem > 0) {
+                let take = (s["count"] < rem) ? s["count"] : rem;
+                s["count"] = s["count"] - take;
+                if (s["count"] <= 0) {
+                    s["id"] = 0;
+                    s["count"] = 0;
+                    s["dur"] = 0;
+                }
+                rem = rem - take;
+            }
+        }
+    }
+}
+
+fn createFurnace() {
+    return {"inId": 0, "inCount": 0, "fuelId": 0, "fuelCount": 0, "outId": 0, "outCount": 0, "burn": 0.0, "maxBurn": 1.0, "cook": 0.0};
+}
+
+fn stepFurnace(furn, dt) {
+    let smOut = blocks.getSmeltOutput(furn["inId"]);
+    let hasInput = (furn["inCount"] > 0 && smOut > 0);
+    let canFitOut = (furn["outId"] == 0 || (furn["outId"] == smOut && furn["outCount"] < 64));
+
+    if (furn["burn"] > 0.0) {
+        furn["burn"] = furn["burn"] - dt * 4.0;
+        if (furn["burn"] < 0.0) { furn["burn"] = 0.0; }
+    }
+
+    if (hasInput && canFitOut && furn["burn"] <= 0.0 && furn["fuelCount"] > 0) {
+        let fTicks = blocks.getFuelTicks(furn["fuelId"]);
+        if (fTicks > 0) {
+            furn["fuelCount"] = furn["fuelCount"] - 1;
+            if (furn["fuelCount"] <= 0) { furn["fuelId"] = 0; }
+            furn["burn"] = fTicks * 1.0;
+            furn["maxBurn"] = fTicks * 1.0;
+        }
+    }
+
+    if (hasInput && canFitOut && furn["burn"] > 0.0) {
+        furn["cook"] = furn["cook"] + dt * 4.0;
+        if (furn["cook"] >= 10.0) {
+            furn["cook"] = 0.0;
+            furn["inCount"] = furn["inCount"] - 1;
+            if (furn["inCount"] <= 0) { furn["inId"] = 0; }
+            furn["outId"] = smOut;
+            furn["outCount"] = furn["outCount"] + 1;
+        }
+    } else {
+        furn["cook"] = 0.0;
+    }
+}
+
+fn createMobMeshes() {
+    return {
+        "pigBody": mesher.createMobPartMesh(0.56, 0.44, 0.84, 28, 240, 156, 166, 255),
+        "pigHead": mesher.createMobPartMesh(0.44, 0.42, 0.44, 28, 248, 178, 186, 255),
+        "pigSnout": mesher.createMobPartMesh(0.24, 0.16, 0.10, 28, 252, 200, 206, 255),
+        "pigLeg": mesher.createMobPartMesh(0.18, 0.34, 0.18, 28, 226, 142, 152, 255),
+        "sheepWool": mesher.createMobPartMesh(0.62, 0.50, 0.86, 25, 244, 244, 240, 255),
+        "sheepHead": mesher.createMobPartMesh(0.38, 0.38, 0.42, 28, 224, 198, 178, 255),
+        "sheepLeg": mesher.createMobPartMesh(0.18, 0.38, 0.18, 28, 214, 188, 168, 255),
+        "zombBody": mesher.createMobPartMesh(0.50, 0.72, 0.28, 28, 44, 134, 152, 255),
+        "zombHead": mesher.createMobPartMesh(0.46, 0.46, 0.46, 28, 92, 158, 76, 255),
+        "zombArm": mesher.createMobPartMesh(0.20, 0.22, 0.62, 28, 86, 150, 70, 255),
+        "zombLeg": mesher.createMobPartMesh(0.22, 0.68, 0.24, 28, 48, 66, 138, 255),
+        "hurtBody": mesher.createMobPartMesh(0.58, 0.46, 0.84, 28, 238, 68, 68, 255),
+        "hurtHead": mesher.createMobPartMesh(0.45, 0.45, 0.45, 28, 248, 86, 86, 255),
+        "hurtLeg": mesher.createMobPartMesh(0.19, 0.38, 0.19, 28, 224, 58, 58, 255),
+        "hurtZBody": mesher.createMobPartMesh(0.50, 0.72, 0.28, 28, 238, 68, 68, 255),
+        "hurtZArm": mesher.createMobPartMesh(0.20, 0.22, 0.62, 28, 245, 82, 82, 255),
+        "hurtZLeg": mesher.createMobPartMesh(0.22, 0.68, 0.24, 28, 224, 58, 58, 255)
+    };
+}
+
+fn spawnInitialMobsNear(w, px, pz) {
+    let mobs = [];
+    let kinds = ["pig", "sheep", "pig", "zombie", "sheep", "zombie"];
+    let offsets = [[-9, -7], [8, -6], [-12, 10], [16, 14], [-6, 14], [18, -12]];
+    let bx = math.floor(px);
+    let bz = math.floor(pz);
+    for i in 0..kinds.length() {
+        let wx = bx + offsets[i][0];
+        let wz = bz + offsets[i][1];
+        let sy = world.getSurfaceY(w, wx, wz);
+        mobs.push({
+            "kind": kinds[i],
+            "x": wx + 0.5,
+            "y": sy + 1.1,
+            "z": wz + 0.5,
+            "vx": 0.0,
+            "vy": 0.0,
+            "vz": 0.0,
+            "yaw": i * 1.1,
+            "hp": (kinds[i] == "zombie") ? 20 : 10,
+            "maxHp": (kinds[i] == "zombie") ? 20 : 10,
+            "hurtTimer": 0.0,
+            "wanderTimer": 0.5 + i * 0.4,
+            "walkPhase": i * 0.8,
+            "moving": jhooth,
+            "alive": sach
+        });
+    }
+    return mobs;
+}
+
+fn spawnInitialMobs(w) {
+    return spawnInitialMobsNear(w, 8.0, 8.0);
+}
+
+fn stepMobs(mobs, w, player, isNight, dt, isCreative) {
+    let attackPlayerDmg = 0;
+    for i in 0..mobs.length() {
+        let m = mobs[i];
+        if (!m["alive"]) { continue; }
+        if (m["hurtTimer"] > 0.0) {
+            m["hurtTimer"] = math.max(0.0, m["hurtTimer"] - dt);
+        }
+
+        let dx = player["x"] - m["x"];
+        let dz = player["z"] - m["z"];
+        let dist = math.sqrt(dx * dx + dz * dz);
+
+        // Respawn distant wandering mobs ahead when exploring infinite terrain
+        if (dist > 54.0) {
+            let rx = math.floor(player["x"]) + (((i % 2 == 0) ? 1 : -1) * (14 + i * 3));
+            let rz = math.floor(player["z"]) + (((i % 3 == 0) ? 1 : -1) * (12 + i * 2));
+            if (world.hasChunkAt(w, rx, rz)) {
+                m["x"] = rx + 0.5;
+                m["z"] = rz + 0.5;
+                m["y"] = world.getSurfaceY(w, rx, rz) + 1.2;
+                m["vx"] = 0.0;
+                m["vy"] = 0.0;
+                m["vz"] = 0.0;
+            }
+            continue;
+        }
+
+        // Apply knockback decay
+        let kvx = m.has("vx") ? m["vx"] : 0.0;
+        let kvz = m.has("vz") ? m["vz"] : 0.0;
+        if (math.abs(kvx) > 0.05 || math.abs(kvz) > 0.05) {
+            let kx = m["x"] + kvx * dt;
+            let kz = m["z"] + kvz * dt;
+            if (world.hasChunkAt(w, kx, kz)) {
+                let bK = world.getBlock(w, math.floor(kx), math.floor(m["y"]), math.floor(kz));
+                if (!blocks.isSolid(bK)) {
+                    m["x"] = kx;
+                    m["z"] = kz;
+                }
+            }
+            let damp = math.max(0.0, 1.0 - dt * 8.0);
+            m["vx"] = kvx * damp;
+            m["vz"] = kvz * damp;
+        } else {
+            m["vx"] = 0.0;
+            m["vz"] = 0.0;
+        }
+
+        let spd = (m["kind"] == "zombie") ? 1.85 : 1.1;
+        if (m["kind"] == "zombie" && (isNight || dist < 11.0) && dist > 1.1 && !isCreative) {
+            m["yaw"] = math.atan2(dx, -dz);
+        } else if (m["kind"] != "zombie" && m["hurtTimer"] > 0.0) {
+            // Flee away when hit
+            m["yaw"] = math.atan2(-dx, dz);
+            spd = 2.4;
+        } else {
+            m["wanderTimer"] = m["wanderTimer"] - dt;
+            if (m["wanderTimer"] <= 0.0) {
+                m["wanderTimer"] = 2.0 + noise.hash2(math.floor(m["x"] * 10), i, 42) * 3.0;
+                m["yaw"] = m["yaw"] + (noise.hash2(i, math.floor(m["z"] * 10), 99) - 0.5) * 3.1;
+            }
+            spd = spd * 0.55;
+        }
+
+        let mx = m["x"] + math.sin(m["yaw"]) * spd * dt;
+        let mz = m["z"] - math.cos(m["yaw"]) * spd * dt;
+        let moved = jhooth;
+        if (world.hasChunkAt(w, mx, mz)) {
+            let curFeet = math.floor(m["y"]);
+            let bAhead = world.getBlock(w, math.floor(mx), curFeet, math.floor(mz));
+            let bAbove = world.getBlock(w, math.floor(mx), curFeet + 1, math.floor(mz));
+            if (!blocks.isSolid(bAhead)) {
+                m["x"] = mx;
+                m["z"] = mz;
+                moved = sach;
+            } else if (!blocks.isSolid(bAbove) && m["vy"] == 0.0) {
+                m["vy"] = 6.5;
+                moved = sach;
+            } else {
+                m["yaw"] = m["yaw"] + 1.8;
+            }
+        }
+        m["moving"] = moved;
+        if (moved) {
+            m["walkPhase"] = (m.has("walkPhase") ? m["walkPhase"] : 0.0) + dt * spd * 6.5;
+        }
+
+        if (world.hasChunkAt(w, m["x"], m["z"])) {
+            m["vy"] = math.max(-24.0, m["vy"] - 20.0 * dt);
+            let ny = m["y"] + m["vy"] * dt;
+            let bUnder = world.getBlock(w, math.floor(m["x"]), math.floor(ny), math.floor(m["z"]));
+            if (blocks.isSolid(bUnder)) {
+                m["y"] = math.floor(ny) + 1.0;
+                m["vy"] = 0.0;
+            } else {
+                m["y"] = ny;
+            }
+        }
+
+        if (m["kind"] == "zombie" && !isCreative && dist < 1.35 && math.abs(player["y"] - m["y"]) < 1.5 && m["hurtTimer"] <= 0.0) {
+            attackPlayerDmg = attackPlayerDmg + 2;
+            m["hurtTimer"] = 1.1;
+        }
+    }
+    return attackPlayerDmg;
+}
+
+fn tryAttackMobWithDrops(mobs, player, dmg) {
+    let sinY = math.sin(player["yaw"]);
+    let cosY = math.cos(player["yaw"]);
+    let fx = sinY;
+    let fz = -cosY;
+    for i in 0..mobs.length() {
+        let m = mobs[i];
+        if (!m["alive"]) { continue; }
+        let dx = m["x"] - player["x"];
+        let dy = (m["y"] + 0.6) - (player["y"] + 1.4);
+        let dz = m["z"] - player["z"];
+        let dist = math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (dist < 3.6 && dist > 0.01) {
+            let dot = (dx * fx + dz * fz) / dist;
+            if (dot > 0.45) {
+                m["hp"] = m["hp"] - dmg;
+                m["hurtTimer"] = 0.42;
+                m["vy"] = 4.6;
+                let hLen = math.max(0.05, math.sqrt(dx * dx + dz * dz));
+                m["vx"] = (dx / hLen) * 6.8;
+                m["vz"] = (dz / hLen) * 6.8;
+                let drops = [];
+                if (m["hp"] <= 0) {
+                    m["alive"] = jhooth;
+                    if (m["kind"] == "pig") {
+                        drops.push({"id": blocks.ITEM_RAW_PORK, "count": 2, "x": m["x"], "y": m["y"] + 0.45, "z": m["z"]});
+                    } else if (m["kind"] == "sheep") {
+                        drops.push({"id": blocks.BLOCK_WOOL, "count": 1, "x": m["x"], "y": m["y"] + 0.45, "z": m["z"]});
+                    } else {
+                        drops.push({"id": blocks.ITEM_COAL, "count": 1, "x": m["x"], "y": m["y"] + 0.45, "z": m["z"]});
+                    }
+                }
+                return {"hit": sach, "drops": drops, "x": m["x"], "y": m["y"] + 0.6, "z": m["z"]};
+            }
+        }
+    }
+    return {"hit": jhooth, "drops": [], "x": 0.0, "y": 0.0, "z": 0.0};
+}
+
+fn tryAttackMob(mobs, player, dmg, inv) {
+    let res = tryAttackMobWithDrops(mobs, player, dmg);
+    if (res["hit"]) {
+        let ds = res["drops"];
+        for di in 0..ds.length() {
+            giveItem(inv, ds[di]["id"], ds[di]["count"]);
+        }
+        return sach;
+    }
+    return jhooth;
+}
+
+fn drawMobs3D(mobs, mobMeshes, texId) {
+    for i in 0..mobs.length() {
+        let m = mobs[i];
+        if (!m["alive"]) { continue; }
+        let yaw = m["yaw"];
+        let ry = -yaw;
+        let fwdX = math.sin(yaw);
+        let fwdZ = -math.cos(yaw);
+        let rightX = math.cos(yaw);
+        let rightZ = math.sin(yaw);
+        let isHurt = m["hurtTimer"] > 0.0;
+        let wp = m.has("walkPhase") ? m["walkPhase"] : 0.0;
+        let mv = m.has("moving") ? m["moving"] : jhooth;
+        let swing = mv ? (math.sin(wp) * 0.16) : 0.0;
+        let liftA = mv ? (math.max(0.0, math.sin(wp)) * 0.06) : 0.0;
+        let liftB = mv ? (math.max(0.0, -math.sin(wp)) * 0.06) : 0.0;
+        let bob = mv ? (math.abs(math.sin(wp)) * 0.025) : 0.0;
+
+        if (m["kind"] == "zombie") {
+            let bm = isHurt ? mobMeshes["hurtZBody"] : mobMeshes["zombBody"];
+            let hm = isHurt ? mobMeshes["hurtHead"] : mobMeshes["zombHead"];
+            let am = isHurt ? mobMeshes["hurtZArm"] : mobMeshes["zombArm"];
+            let lm = isHurt ? mobMeshes["hurtZLeg"] : mobMeshes["zombLeg"];
+            // 2 swinging legs
+            egui.gfxDrawMesh(lm, texId, m["x"] - rightX * 0.13 + fwdX * swing, m["y"] + 0.34 + liftA, m["z"] - rightZ * 0.13 + fwdZ * swing, ry, 1.0, 0);
+            egui.gfxDrawMesh(lm, texId, m["x"] + rightX * 0.13 - fwdX * swing, m["y"] + 0.34 + liftB, m["z"] + rightZ * 0.13 - fwdZ * swing, ry, 1.0, 0);
+            // Torso & head
+            egui.gfxDrawMesh(bm, texId, m["x"], m["y"] + 1.04 + bob, m["z"], ry, 1.0, 0);
+            egui.gfxDrawMesh(hm, texId, m["x"], m["y"] + 1.63 + bob, m["z"], ry, 1.0, 0);
+            // 2 outstretched zombie arms
+            egui.gfxDrawMesh(am, texId, m["x"] - rightX * 0.35 + fwdX * (0.34 - swing * 0.35), m["y"] + 1.24 + bob, m["z"] - rightZ * 0.35 + fwdZ * (0.34 - swing * 0.35), ry, 1.0, 0);
+            egui.gfxDrawMesh(am, texId, m["x"] + rightX * 0.35 + fwdX * (0.34 + swing * 0.35), m["y"] + 1.24 + bob, m["z"] + rightZ * 0.35 + fwdZ * (0.34 + swing * 0.35), ry, 1.0, 0);
+        } else if (m["kind"] == "pig") {
+            let bm = isHurt ? mobMeshes["hurtBody"] : mobMeshes["pigBody"];
+            let hm = isHurt ? mobMeshes["hurtHead"] : mobMeshes["pigHead"];
+            let lm = isHurt ? mobMeshes["hurtLeg"] : mobMeshes["pigLeg"];
+            // 4 animated legs
+            egui.gfxDrawMesh(lm, texId, m["x"] - rightX * 0.17 + fwdX * (0.25 + swing), m["y"] + 0.17 + liftA, m["z"] - rightZ * 0.17 + fwdZ * (0.25 + swing), ry, 1.0, 0);
+            egui.gfxDrawMesh(lm, texId, m["x"] + rightX * 0.17 + fwdX * (0.25 - swing), m["y"] + 0.17 + liftB, m["z"] + rightZ * 0.17 + fwdZ * (0.25 - swing), ry, 1.0, 0);
+            egui.gfxDrawMesh(lm, texId, m["x"] - rightX * 0.17 + fwdX * (-0.25 - swing), m["y"] + 0.17 + liftB, m["z"] - rightZ * 0.17 + fwdZ * (-0.25 - swing), ry, 1.0, 0);
+            egui.gfxDrawMesh(lm, texId, m["x"] + rightX * 0.17 + fwdX * (-0.25 + swing), m["y"] + 0.17 + liftA, m["z"] + rightZ * 0.17 + fwdZ * (-0.25 + swing), ry, 1.0, 0);
+            // Body, head & snout
+            egui.gfxDrawMesh(bm, texId, m["x"], m["y"] + 0.50 + bob, m["z"], ry, 1.0, 0);
+            egui.gfxDrawMesh(hm, texId, m["x"] + fwdX * 0.44, m["y"] + 0.62 + bob, m["z"] + fwdZ * 0.44, ry, 1.0, 0);
+            if (!isHurt) {
+                egui.gfxDrawMesh(mobMeshes["pigSnout"], texId, m["x"] + fwdX * 0.68, m["y"] + 0.54 + bob, m["z"] + fwdZ * 0.68, ry, 1.0, 0);
+            }
+        } else {
+            let bm = isHurt ? mobMeshes["hurtBody"] : mobMeshes["sheepWool"];
+            let hm = isHurt ? mobMeshes["hurtHead"] : mobMeshes["sheepHead"];
+            let lm = isHurt ? mobMeshes["hurtLeg"] : mobMeshes["sheepLeg"];
+            // 4 animated legs
+            egui.gfxDrawMesh(lm, texId, m["x"] - rightX * 0.17 + fwdX * (0.25 + swing), m["y"] + 0.19 + liftA, m["z"] - rightZ * 0.17 + fwdZ * (0.25 + swing), ry, 1.0, 0);
+            egui.gfxDrawMesh(lm, texId, m["x"] + rightX * 0.17 + fwdX * (0.25 - swing), m["y"] + 0.19 + liftB, m["z"] + rightZ * 0.17 + fwdZ * (0.25 - swing), ry, 1.0, 0);
+            egui.gfxDrawMesh(lm, texId, m["x"] - rightX * 0.17 + fwdX * (-0.25 - swing), m["y"] + 0.19 + liftB, m["z"] - rightZ * 0.17 + fwdZ * (-0.25 - swing), ry, 1.0, 0);
+            egui.gfxDrawMesh(lm, texId, m["x"] + rightX * 0.17 + fwdX * (-0.25 + swing), m["y"] + 0.19 + liftA, m["z"] + rightZ * 0.17 + fwdZ * (-0.25 + swing), ry, 1.0, 0);
+            // Wool body & head
+            egui.gfxDrawMesh(bm, texId, m["x"], m["y"] + 0.56 + bob, m["z"], ry, 1.0, 0);
+            egui.gfxDrawMesh(hm, texId, m["x"] + fwdX * 0.45, m["y"] + 0.74 + bob, m["z"] + fwdZ * 0.45, ry, 1.0, 0);
+        }
+    }
+}

@@ -1,0 +1,270 @@
+// apps/memecraft/src/controls.meme
+// Unified Desktop (Keyboard + Pointer-Lock Mouse + Wheel), Graphic Multi-Touch HUD, & Gamepad Input
+
+import "egui";
+import "math";
+
+fn makeControlState(isMobile) {
+    return {
+        "touchMode": isMobile,
+        "joyId": -1,
+        "lookId": -1,
+        "joyVecX": 0.0,
+        "joyVecY": 0.0,
+        "lastSpaceUpTime": -10.0,
+        "wasSpaceDown": jhooth,
+        "lastWUpTime": -10.0,
+        "wasWDown": jhooth,
+        "sprintLatched": jhooth,
+        "prevTouchBtnInv": jhooth,
+        "prevTouchBtnPause": jhooth
+    };
+}
+
+fn deadzone(v, dz) {
+    if (math.abs(v) <= dz) { return 0.0; }
+    let sign = (v > 0.0) ? 1.0 : -1.0;
+    return sign * ((math.abs(v) - dz) / (1.0 - dz));
+}
+
+fn pollControls(ctrl, vw, vh, uiOpen, clockSec, touchPref, sens) {
+    if (touchPref == "touch") { ctrl["touchMode"] = sach; }
+    else if (touchPref == "desktop") { ctrl["touchMode"] = jhooth; }
+
+    let moveFwd = 0.0;
+    let moveRight = 0.0;
+    let yawDelta = 0.0;
+    let pitchDelta = 0.0;
+    let jumpHeld = jhooth;
+    let crouchHeld = jhooth;
+    let sprintHeld = jhooth;
+    let flyToggle = jhooth;
+    let mineHeld = jhooth;
+    let placeTap = jhooth;
+    let attackTap = jhooth;
+    let toggleInv = egui.wasKeyPressed("E");
+    let togglePause = egui.wasKeyPressed("Escape");
+    let toggleF3 = egui.wasKeyPressed("F3");
+    let toggleFullscreen = egui.wasKeyPressed("F11");
+    let toggleMode = egui.wasKeyPressed("M");
+    let dropKey = egui.wasKeyPressed("Q");
+    let hotbarSelect = -1;
+    let wheelStep = 0;
+
+    // 1..9 direct hotbar keys
+    for slot in 0..9 {
+        if (egui.wasKeyPressed(string(slot + 1))) {
+            hotbarSelect = slot;
+        }
+    }
+
+    // Desktop keyboard + mouse + scroll wheel in gameplay
+    if (!uiOpen) {
+        if (egui.isKeyDown("W") || egui.isKeyDown("Up")) { moveFwd = moveFwd + 1.0; }
+        if (egui.isKeyDown("S") || egui.isKeyDown("Down")) { moveFwd = moveFwd - 1.0; }
+        if (egui.isKeyDown("D")) { moveRight = moveRight + 1.0; }
+        if (egui.isKeyDown("A")) { moveRight = moveRight - 1.0; }
+        if (egui.isKeyDown("Right")) { yawDelta = yawDelta + 0.045; }
+        if (egui.isKeyDown("Left")) { yawDelta = yawDelta - 0.045; }
+
+        let spDown = egui.isKeyDown("Space");
+        jumpHeld = spDown;
+        if (spDown && !ctrl["wasSpaceDown"]) {
+            if (clockSec - ctrl["lastSpaceUpTime"] < 0.32) {
+                flyToggle = sach;
+                ctrl["lastSpaceUpTime"] = -10.0;
+            }
+        }
+        if (!spDown && ctrl["wasSpaceDown"]) {
+            ctrl["lastSpaceUpTime"] = clockSec;
+        }
+        ctrl["wasSpaceDown"] = spDown;
+
+        let wDown = egui.isKeyDown("W");
+        if (wDown && !ctrl["wasWDown"]) {
+            if (clockSec - ctrl["lastWUpTime"] < 0.32) {
+                ctrl["sprintLatched"] = sach;
+            }
+        }
+        if (!wDown && ctrl["wasWDown"]) {
+            ctrl["lastWUpTime"] = clockSec;
+            ctrl["sprintLatched"] = jhooth;
+        }
+        ctrl["wasWDown"] = wDown;
+
+        crouchHeld = egui.isKeyDown("Shift");
+        sprintHeld = egui.isKeyDown("Control") || (ctrl["sprintLatched"] && wDown);
+
+        if (egui.isPointerLocked()) {
+            let mdx = egui.mouseDeltaX();
+            let mdy = egui.mouseDeltaY();
+            yawDelta = yawDelta + mdx * 0.0026 * sens;
+            pitchDelta = pitchDelta - mdy * 0.0024 * sens;
+
+            if (egui.isMouseDown(0)) { mineHeld = sach; }
+            if (egui.wasMousePressed(0)) { attackTap = sach; }
+            if (egui.wasMousePressed(2)) { placeTap = sach; }
+        }
+
+        if (egui.isKeyDown("F")) { mineHeld = sach; }
+        if (egui.wasKeyPressed("F")) { attackTap = sach; }
+        if (egui.wasKeyPressed("R") || egui.wasKeyPressed("Enter")) { placeTap = sach; }
+
+        let wd = egui.wheelDelta();
+        if (wd > 0.05) { wheelStep = -1; }
+        else if (wd < -0.05) { wheelStep = 1; }
+    }
+
+    // Gamepad support (axes[0..3] + buttons)
+    let pads = egui.getGamepads();
+    if (pads.length() > 0 && !uiOpen) {
+        let gp = pads[0];
+        let ax = gp["axes"];
+        let bt = gp["buttons"];
+        if (ax.length() >= 4) {
+            moveRight = moveRight + deadzone(ax[0], 0.16);
+            moveFwd = moveFwd - deadzone(ax[1], 0.16);
+            yawDelta = yawDelta + deadzone(ax[2], 0.16) * 0.055 * sens;
+            pitchDelta = pitchDelta - deadzone(ax[3], 0.16) * 0.045 * sens;
+        }
+        if (bt.length() >= 8) {
+            if (bt[0]) { jumpHeld = sach; }
+            if (bt[1]) { crouchHeld = sach; }
+            if (bt[6]) { placeTap = sach; }
+            if (bt[7]) { mineHeld = sach; }
+        }
+    }
+
+    // Multi-touch controls
+    let touches = egui.getTouches();
+    if (touches.length() > 0 && touchPref == "auto") {
+        ctrl["touchMode"] = sach;
+    }
+    egui.setGameTouchMode(ctrl["touchMode"] && !uiOpen);
+
+    let joyCx = 88.0;
+    let joyCy = vh - 116.0;
+    let joyRadius = 56.0;
+
+    let barW = 9 * 42 + 8;
+    let barX = (vw - barW) * 0.5;
+    let barY = vh - 54;
+
+    let mineX = vw - 156.0; let mineY = vh - 124.0;
+    let plcX  = vw - 82.0;  let plcY  = vh - 168.0;
+    let jmpX  = vw - 82.0;  let jmpY  = vh - 96.0;
+    let snkX  = vw - 156.0; let snkY  = vh - 58.0;
+    let invX  = barX + barW + 8.0; let invY = barY + 2.0;
+    let pauX  = vw * 0.5 - 20.0;   let pauY = 10.0;
+
+    let activeJoy = jhooth;
+    let activeLook = jhooth;
+    let touchBtnInvNow = jhooth;
+    let touchBtnPauseNow = jhooth;
+
+    if (!uiOpen && ctrl["touchMode"]) {
+        for ti in 0..touches.length() {
+            let t = touches[ti];
+            let tid = t["id"];
+            let tx = t["x"] - 14.0;
+            let ty = t["y"] - 12.0;
+            let ph = t["phase"];
+            let active = (ph == "down" || ph == "move");
+            if (!active) { continue; }
+
+            if (tx >= pauX && tx <= pauX + 40.0 && ty >= pauY && ty <= pauY + 28.0) {
+                touchBtnPauseNow = sach;
+                continue;
+            }
+            if (tx >= invX && tx <= invX + 42.0 && ty >= invY && ty <= invY + 42.0) {
+                touchBtnInvNow = sach;
+                continue;
+            }
+            // Hotbar tap selection via touch
+            if (tx >= barX && tx <= barX + barW && ty >= barY && ty <= barY + 46.0) {
+                let sIdx = math.floor((tx - barX - 4.0) / 42.0);
+                if (sIdx >= 0 && sIdx < 9) {
+                    hotbarSelect = sIdx;
+                }
+                continue;
+            }
+            if (tx >= mineX && tx <= mineX + 60.0 && ty >= mineY && ty <= mineY + 56.0) {
+                mineHeld = sach;
+                if (ph == "down") { attackTap = sach; }
+                continue;
+            }
+            if (tx >= plcX && tx <= plcX + 60.0 && ty >= plcY && ty <= plcY + 56.0) {
+                if (ph == "down") { placeTap = sach; }
+                continue;
+            }
+            if (tx >= jmpX && tx <= jmpX + 60.0 && ty >= jmpY && ty <= jmpY + 56.0) {
+                jumpHeld = sach;
+                continue;
+            }
+            if (tx >= snkX && tx <= snkX + 60.0 && ty >= snkY && ty <= snkY + 44.0) {
+                crouchHeld = sach;
+                continue;
+            }
+
+            // Left virtual joystick zone
+            if (tx < vw * 0.42 && (ctrl["joyId"] < 0 || ctrl["joyId"] == tid)) {
+                ctrl["joyId"] = tid;
+                activeJoy = sach;
+                let dx = math.clamp((tx - joyCx) / joyRadius, -1.0, 1.0);
+                let dy = math.clamp((ty - joyCy) / joyRadius, -1.0, 1.0);
+                ctrl["joyVecX"] = dx;
+                ctrl["joyVecY"] = dy;
+                moveRight = moveRight + dx;
+                moveFwd = moveFwd - dy;
+                continue;
+            }
+
+            // Right look pad zone
+            if (tx >= vw * 0.42 && (ctrl["lookId"] < 0 || ctrl["lookId"] == tid)) {
+                ctrl["lookId"] = tid;
+                activeLook = sach;
+                yawDelta = yawDelta + t["dx"] * 0.0050 * sens;
+                pitchDelta = pitchDelta - t["dy"] * 0.0046 * sens;
+            }
+        }
+    }
+
+    if (!activeJoy) {
+        ctrl["joyId"] = -1;
+        ctrl["joyVecX"] = 0.0;
+        ctrl["joyVecY"] = 0.0;
+    }
+    if (!activeLook) {
+        ctrl["lookId"] = -1;
+    }
+    if (touchBtnInvNow && !ctrl["prevTouchBtnInv"]) {
+        toggleInv = sach;
+    }
+    ctrl["prevTouchBtnInv"] = touchBtnInvNow;
+    if (touchBtnPauseNow && !ctrl["prevTouchBtnPause"]) {
+        togglePause = sach;
+    }
+    ctrl["prevTouchBtnPause"] = touchBtnPauseNow;
+
+    return {
+        "moveFwd": math.clamp(moveFwd, -1.0, 1.0),
+        "moveRight": math.clamp(moveRight, -1.0, 1.0),
+        "yawDelta": yawDelta,
+        "pitchDelta": pitchDelta,
+        "jumpHeld": jumpHeld,
+        "crouchHeld": crouchHeld,
+        "sprintHeld": sprintHeld,
+        "flyToggle": flyToggle,
+        "mineHeld": mineHeld,
+        "attackTap": attackTap,
+        "placeTap": placeTap,
+        "toggleInv": toggleInv,
+        "togglePause": togglePause,
+        "toggleF3": toggleF3,
+        "toggleFullscreen": toggleFullscreen,
+        "toggleMode": toggleMode,
+        "dropKey": dropKey,
+        "hotbarSelect": hotbarSelect,
+        "wheelStep": wheelStep
+    };
+}

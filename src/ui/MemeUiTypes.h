@@ -3,6 +3,9 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
+#include <cctype>
+#include <cstdlib>
 #include <functional>
 #include <algorithm>
 #include <sstream>
@@ -518,6 +521,160 @@ struct UiInputState {
     bool rtl = false;
     double elapsedMs = 0.0;
     double deltaMs = 16.67;
+
+    // -----------------------------------------------------------------------
+    // Game / Engine Input State (Desktop keyboard, pointer-lock, touch, gamepad)
+    // -----------------------------------------------------------------------
+    struct TouchPoint {
+        int64_t id = 0;
+        double x = 0.0;
+        double y = 0.0;
+        double dx = 0.0;
+        double dy = 0.0;
+        std::string phase = "move"; // "down", "move", "up", "cancel"
+    };
+
+    struct GamepadState {
+        int64_t id = 0;
+        bool connected = false;
+        std::vector<double> axes;
+        std::vector<bool> buttons;
+    };
+
+    std::unordered_set<std::string> downKeys;
+    std::unordered_set<std::string> pressedKeys;
+    std::unordered_set<std::string> releasedKeys;
+    bool pointerLocked = false;
+    double mouseDeltaX = 0.0;
+    double mouseDeltaY = 0.0;
+    bool gameTouchMode = false;
+    std::vector<TouchPoint> touches;
+    std::vector<GamepadState> gamepads;
+
+    static std::string normalizeKeyName(const std::string &raw) {
+        if (raw.empty()) return "";
+        if (raw == " ") return "Space";
+        if (raw.size() == 1) {
+            unsigned char ch = static_cast<unsigned char>(raw[0]);
+            if (ch >= 'a' && ch <= 'z') return std::string(1, static_cast<char>(ch - 'a' + 'A'));
+            if (ch >= 'A' && ch <= 'Z') return raw;
+            if (ch >= '0' && ch <= '9') return raw;
+            return raw;
+        }
+        std::string low = raw;
+        for (char &c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (low == "space" || low == "spacebar") return "Space";
+        if (low == "shift" || low == "shiftleft" || low == "shiftright" || low == "lshift" || low == "rshift") return "Shift";
+        if (low == "control" || low == "ctrl" || low == "controlleft" || low == "controlright" || low == "lctrl" || low == "rctrl") return "Control";
+        if (low == "alt" || low == "altleft" || low == "altright" || low == "option") return "Alt";
+        if (low == "meta" || low == "metaleft" || low == "metaright" || low == "super" || low == "command" || low == "cmd") return "Meta";
+        if (low == "escape" || low == "esc") return "Escape";
+        if (low == "enter" || low == "return") return "Enter";
+        if (low == "tab") return "Tab";
+        if (low == "backspace") return "Backspace";
+        if (low == "delete" || low == "del") return "Delete";
+        if (low == "up" || low == "arrowup") return "Up";
+        if (low == "down" || low == "arrowdown") return "Down";
+        if (low == "left" || low == "arrowleft") return "Left";
+        if (low == "right" || low == "arrowright") return "Right";
+        if (low.size() >= 2 && low[0] == 'f') {
+            bool allDig = true;
+            for (size_t i = 1; i < low.size(); ++i) if (low[i] < '0' || low[i] > '9') { allDig = false; break; }
+            if (allDig) {
+                int fn = std::atoi(low.c_str() + 1);
+                if (fn >= 1 && fn <= 12) return "F" + std::to_string(fn);
+            }
+        }
+        if (low.rfind("key", 0) == 0 && low.size() == 4 && low[3] >= 'a' && low[3] <= 'z') {
+            return std::string(1, static_cast<char>(low[3] - 'a' + 'A'));
+        }
+        if (low.rfind("digit", 0) == 0 && low.size() == 6 && low[5] >= '0' && low[5] <= '9') {
+            return std::string(1, low[5]);
+        }
+        return raw;
+    }
+
+    void recordKeyDown(const std::string &raw) {
+        std::string k = normalizeKeyName(raw);
+        if (k.empty()) return;
+        if (downKeys.find(k) == downKeys.end()) {
+            pressedKeys.insert(k);
+        }
+        downKeys.insert(k);
+    }
+
+    void recordKeyUp(const std::string &raw) {
+        std::string k = normalizeKeyName(raw);
+        if (k.empty()) return;
+        if (downKeys.erase(k) > 0) {
+            releasedKeys.insert(k);
+        } else {
+            releasedKeys.insert(k);
+        }
+    }
+
+    void clearFrameEdges() {
+        pressedKeys.clear();
+        releasedKeys.clear();
+        mouseDeltaX = 0.0;
+        mouseDeltaY = 0.0;
+        for (size_t i = 0; i < touches.size();) {
+            if (touches[i].phase == "up" || touches[i].phase == "cancel") {
+                touches.erase(touches.begin() + static_cast<ptrdiff_t>(i));
+            } else {
+                touches[i].phase = "move";
+                touches[i].dx = 0.0;
+                touches[i].dy = 0.0;
+                ++i;
+            }
+        }
+    }
+};
+
+struct Gfx3dVertex {
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float u = 0.0f;
+    float v = 0.0f;
+    uint32_t rgba = 0xFFFFFFFFu;
+};
+static_assert(sizeof(Gfx3dVertex) == 24, "Gfx3dVertex must be tightly packed 24 bytes");
+
+struct Gfx3dTextureData {
+    int id = 0;
+    int width = 0;
+    int height = 0;
+    bool nearestFilter = true;
+    uint64_t version = 1;
+    std::vector<uint8_t> rgba;
+};
+
+struct Gfx3dMeshData {
+    int id = 0;
+    uint64_t version = 1;
+    std::vector<uint8_t> vertexBytes;
+    std::vector<uint8_t> indexBytes;
+};
+
+struct Gfx3dDrawCmd {
+    int meshId = 0;
+    int texId = 0;
+    float modelX = 0.0f;
+    float modelY = 0.0f;
+    float modelZ = 0.0f;
+    float rotY = 0.0f;
+    float scale = 1.0f;
+    int passMode = 0; // 0 = opaque, 1 = cutout, 2 = translucent
+};
+
+struct Gfx3dCameraPass {
+    bool active = false;
+    float camX = 0.0f, camY = 0.0f, camZ = 0.0f;
+    float yaw = 0.0f, pitch = 0.0f, fovDeg = 70.0f, nearZ = 0.1f, farZ = 200.0f;
+    float skyR = 0.53f, skyG = 0.81f, skyB = 0.92f;
+    float fogStart = 48.0f, fogEnd = 128.0f;
+    std::vector<Gfx3dDrawCmd> drawCmds;
 };
 
 struct UiPainter;

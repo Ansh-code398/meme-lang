@@ -109,6 +109,7 @@ void TypeChecker::initGlobals()
     globals->define("int", Type::Function({Type::Any()}, Type::Ank()), true);
     globals->define("int32", Type::Function({Type::Any()}, Type::Int32()), true);
     globals->define("ank32", Type::Function({Type::Any()}, Type::Int32()), true);
+    globals->define("i32", Type::Function({Type::Any()}, Type::Int32()), true);
     globals->define("byte", Type::Function({Type::Any()}, Type::Byte()), true);
     globals->define("chota_ank", Type::Function({Type::Any()}, Type::Byte()), true);
     globals->define("u8", Type::Function({Type::Any()}, Type::Byte()), true);
@@ -118,6 +119,7 @@ void TypeChecker::initGlobals()
     globals->define("dashamlav", Type::Function({Type::Any()}, Type::Point()), true);
     globals->define("float", Type::Function({Type::Any()}, Type::Point()), true);
     globals->define("float32", Type::Function({Type::Any()}, Type::Float32()), true);
+    globals->define("f32", Type::Function({Type::Any()}, Type::Float32()), true);
     globals->define("double", Type::Function({Type::Any()}, Type::Point()), true);
     globals->define("char", Type::Function({Type::Any()}, Type::Char()), true);
     globals->define("akshar", Type::Function({Type::Any()}, Type::Char()), true);
@@ -930,9 +932,9 @@ std::shared_ptr<Type> TypeChecker::checkExpr(const Expr *expr, std::shared_ptr<T
         return Type::Bytes();
     }
 
-    if (dynamic_cast<const FloatExpr *>(expr))
+    if (auto *fl = dynamic_cast<const FloatExpr *>(expr))
     {
-        return Type::Point();
+        return fl->isFloat32 ? Type::Float32() : Type::Point();
     }
 
     if (dynamic_cast<const StringExpr *>(expr))
@@ -988,6 +990,99 @@ std::shared_ptr<Type> TypeChecker::checkExpr(const Expr *expr, std::shared_ptr<T
         return valType;
     }
 
+    if (auto *ca = dynamic_cast<const CompoundAssignExpr *>(expr))
+    {
+        auto targetType = checkExpr(ca->target.get(), env);
+        auto valType = checkExpr(ca->value.get(), env);
+
+        std::shared_ptr<TypeSymbol> sym = nullptr;
+        if (auto *ident = dynamic_cast<const IdentifierExpr *>(ca->target.get()))
+        {
+            sym = env->lookup(ident->name);
+            if (sym && sym->isConst)
+            {
+                throw std::runtime_error("Line " + std::to_string(ca->line) +
+                                         ": Shanti gadadhari Bheem! Constant / atal variable '" + ident->name +
+                                         "' ko modify nahi kar sakte!");
+            }
+        }
+        else if (auto *deref = dynamic_cast<const DerefExpr *>(ca->target.get()))
+        {
+            auto ptrType = checkExpr(deref->operand.get(), env);
+            if (ptrType->isConst)
+            {
+                throw std::runtime_error("Line " + std::to_string(ca->line) +
+                                         ": Shanti gadadhari Bheem! Const / atal pointer ke through memory mutate nahi kar sakte!");
+            }
+        }
+
+        if (targetType->isAny() || valType->isAny() || targetType->kind == TypeKind::CLASS)
+        {
+            return targetType->isAny() ? valType : targetType;
+        }
+
+        TokenType op = ca->op.type;
+        if (op == TokenType::BIT_AND_ASSIGN || op == TokenType::BIT_OR_ASSIGN ||
+            op == TokenType::BIT_XOR_ASSIGN || op == TokenType::SHL_ASSIGN ||
+            op == TokenType::SHR_ASSIGN || op == TokenType::MOD_ASSIGN)
+        {
+            if (targetType->isInteger() && valType->isInteger())
+            {
+                return targetType;
+            }
+            throw std::runtime_error("Line " + std::to_string(ca->line) +
+                                     ": Aukaat ke bahar! Operator '" + ca->op.value +
+                                     "' sirf integer types par chal sakta hai, '" +
+                                     targetType->toString() + "' aur '" + valType->toString() + "' par nahi!");
+        }
+
+        if (op == TokenType::PLUS_ASSIGN)
+        {
+            if (targetType->kind == TypeKind::BOL)
+            {
+                return Type::Bol();
+            }
+            if (targetType->kind == TypeKind::LIST && valType->kind == TypeKind::LIST)
+            {
+                return targetType;
+            }
+            if (targetType->kind == TypeKind::BYTES && valType->kind == TypeKind::BYTES)
+            {
+                return targetType;
+            }
+        }
+
+        if (targetType->isNumeric() && valType->isNumeric())
+        {
+            if (targetType->isInteger() && valType->isInteger())
+            {
+                return targetType;
+            }
+            auto widened = (Type::numericRank(targetType->kind) >= Type::numericRank(valType->kind))
+                               ? targetType
+                               : valType;
+            if (sym && sym->isExplicit && !widened->isAssignableTo(*targetType))
+            {
+                throw std::runtime_error("Line " + std::to_string(ca->line) +
+                                         ": Aukaat ke bahar! '" + targetType->toString() +
+                                         "' mein '" + widened->toString() + "' assign nahi kar sakte!");
+            }
+            if (sym && !sym->isExplicit)
+            {
+                if (auto *ident = dynamic_cast<const IdentifierExpr *>(ca->target.get()))
+                {
+                    env->assign(ident->name, widened, ca->line);
+                }
+                return widened;
+            }
+            return targetType;
+        }
+
+        throw std::runtime_error("Line " + std::to_string(ca->line) +
+                                 ": Aukaat ke bahar! Operator '" + ca->op.value + "' type '" +
+                                 targetType->toString() + "' aur '" + valType->toString() + "' par nahi chal sakta!");
+    }
+
     if (auto *un = dynamic_cast<const UnaryExpr *>(expr))
     {
         auto operandType = checkExpr(un->operand.get(), env);
@@ -998,6 +1093,19 @@ std::shared_ptr<Type> TypeChecker::checkExpr(const Expr *expr, std::shared_ptr<T
                 return Type::Any();
             }
             return Type::Sach();
+        }
+        if (un->op.type == TokenType::BIT_NOT)
+        {
+            if (operandType->isInteger())
+            {
+                return operandType;
+            }
+            if (operandType->isAny() || operandType->kind == TypeKind::CLASS)
+            {
+                return Type::Any();
+            }
+            throw std::runtime_error("Line " + std::to_string(un->line) + ": Aukaat ke bahar! Unary operator '~' sirf integer types par chal sakta hai, mila '" +
+                                     operandType->toString() + "'!");
         }
         if (un->op.type == TokenType::MINUS || un->op.type == TokenType::PLUS)
         {
@@ -1032,6 +1140,10 @@ std::shared_ptr<Type> TypeChecker::checkExpr(const Expr *expr, std::shared_ptr<T
             return Type::Any();
         }
 
+        auto widenNumeric = [](const std::shared_ptr<Type> &a, const std::shared_ptr<Type> &bType) -> std::shared_ptr<Type> {
+            return (Type::numericRank(a->kind) >= Type::numericRank(bType->kind)) ? a : bType;
+        };
+
         TokenType op = b->op.type;
 
         // Equality operators
@@ -1053,15 +1165,23 @@ std::shared_ptr<Type> TypeChecker::checkExpr(const Expr *expr, std::shared_ptr<T
             {
                 return Type::Bol();
             }
-            if (left->kind == TypeKind::ANK && right->kind == TypeKind::ANK)
-            {
-                return Type::Ank();
-            }
             if (left->isNumeric() && right->isNumeric())
             {
-                return Type::Point();
+                return widenNumeric(left, right);
             }
             if (left->kind == TypeKind::LIST && right->kind == TypeKind::LIST)
+            {
+                return left;
+            }
+            if (left->kind == TypeKind::BYTES && right->kind == TypeKind::BYTES)
+            {
+                return Type::Bytes();
+            }
+            if (left->kind == TypeKind::TUPLE && right->kind == TypeKind::TUPLE)
+            {
+                return Type::Tuple();
+            }
+            if (left->kind == TypeKind::SET && right->kind == TypeKind::SET)
             {
                 return left;
             }
@@ -1072,18 +1192,24 @@ std::shared_ptr<Type> TypeChecker::checkExpr(const Expr *expr, std::shared_ptr<T
         // Multiply operator
         if (op == TokenType::MULTIPLY)
         {
-            if ((left->kind == TypeKind::BOL && right->kind == TypeKind::ANK) ||
-                (left->kind == TypeKind::ANK && right->kind == TypeKind::BOL))
+            if ((left->kind == TypeKind::BOL && right->isInteger()) ||
+                (left->isInteger() && right->kind == TypeKind::BOL))
             {
                 return Type::Bol();
             }
-            if (left->kind == TypeKind::ANK && right->kind == TypeKind::ANK)
+            if ((left->kind == TypeKind::BYTES && right->isInteger()) ||
+                (left->isInteger() && right->kind == TypeKind::BYTES))
             {
-                return Type::Ank();
+                return Type::Bytes();
+            }
+            if ((left->kind == TypeKind::LIST && right->isInteger()) ||
+                (left->isInteger() && right->kind == TypeKind::LIST))
+            {
+                return (left->kind == TypeKind::LIST) ? left : right;
             }
             if (left->isNumeric() && right->isNumeric())
             {
-                return Type::Point();
+                return widenNumeric(left, right);
             }
             throw std::runtime_error("Line " + std::to_string(b->line) + ": Aukaat ke bahar! Operator '*' type '" +
                                      left->toString() + "' aur '" + right->toString() + "' ke beech nahi chal sakta!");
@@ -1092,21 +1218,39 @@ std::shared_ptr<Type> TypeChecker::checkExpr(const Expr *expr, std::shared_ptr<T
         // Minus, Divide, Modulo
         if (op == TokenType::MINUS || op == TokenType::DIVIDE || op == TokenType::MOD)
         {
+            if (op == TokenType::MINUS && left->kind == TypeKind::SET && right->kind == TypeKind::SET)
+            {
+                return left;
+            }
+            if (op == TokenType::MOD)
+            {
+                if (left->isInteger() && right->isInteger())
+                {
+                    return widenNumeric(left, right);
+                }
+                throw std::runtime_error("Line " + std::to_string(b->line) + ": Aukaat ke bahar! Operator '%' sirf integer types par chal sakta hai, '" +
+                                         left->toString() + "' aur '" + right->toString() + "' par nahi!");
+            }
             if (left->isNumeric() && right->isNumeric())
             {
-                if (op == TokenType::MOD)
-                {
-                    return (left->kind == TypeKind::ANK && right->kind == TypeKind::ANK) ? Type::Ank() : Type::Point();
-                }
-                if (left->kind == TypeKind::ANK && right->kind == TypeKind::ANK)
-                {
-                    return Type::Ank();
-                }
-                return Type::Point();
+                return widenNumeric(left, right);
             }
             throw std::runtime_error("Line " + std::to_string(b->line) + ": Aukaat ke bahar! Operator '" +
                                      b->op.value + "' type '" + left->toString() + "' aur '" +
                                      right->toString() + "' ke beech nahi chal sakta!");
+        }
+
+        // Bitwise operators: &, |, ^, <<, >>
+        if (op == TokenType::BIT_AND || op == TokenType::BIT_OR || op == TokenType::BIT_XOR ||
+            op == TokenType::SHL || op == TokenType::SHR)
+        {
+            if (left->isInteger() && right->isInteger())
+            {
+                return widenNumeric(left, right);
+            }
+            throw std::runtime_error("Line " + std::to_string(b->line) + ": Aukaat ke bahar! Bitwise operator '" +
+                                     b->op.value + "' sirf integer types par chal sakta hai, '" +
+                                     left->toString() + "' aur '" + right->toString() + "' par nahi!");
         }
 
         // Comparison operators: <, <=, >, >=
@@ -1358,6 +1502,10 @@ std::shared_ptr<Type> TypeChecker::checkExpr(const Expr *expr, std::shared_ptr<T
         if (objType->kind == TypeKind::BOL)
         {
             return Type::Bol();
+        }
+        if (objType->kind == TypeKind::BYTES)
+        {
+            return Type::Byte();
         }
         return Type::Any();
     }

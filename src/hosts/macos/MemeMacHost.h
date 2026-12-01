@@ -10,6 +10,7 @@
 #include "../../ui/MemeUiTessellator.h"
 #include "../../ui/MemeUiRuntime.h"
 #include "../../platform/MemeNativeApis.h"
+#include "../apple/MemeAppleGfxAudio.h"
 #include <dlfcn.h>
 #import <objc/message.h>
 #include <algorithm>
@@ -55,11 +56,26 @@ inline std::string mapCocoaKey(NSEvent *ev) {
         case 116: return "PageUp";
         case 121: return "PageDown";
         case 49:  return " ";
+        case 122: return "F1";
+        case 120: return "F2";
+        case 99:  return "F3";
+        case 118: return "F4";
+        case 96:  return "F5";
+        case 97:  return "F6";
+        case 98:  return "F7";
+        case 100: return "F8";
+        case 101: return "F9";
+        case 109: return "F10";
+        case 103: return "F11";
+        case 111: return "F12";
         default: break;
     }
     NSString *chars = [ev charactersIgnoringModifiers];
     if (chars && [chars length] > 0) {
         unichar uc = [chars characterAtIndex:0];
+        if (uc >= 0xF704 && uc <= 0xF70F) {
+            return "F" + std::to_string(1 + static_cast<int>(uc - 0xF704));
+        }
         if (uc >= 32 && uc != 127 && !(uc >= 0xF700 && uc <= 0xF8FF)) {
             return std::string([chars UTF8String]);
         }
@@ -145,6 +161,7 @@ fragment float4 meme_ui_fragment(
 @property (nonatomic, assign) std::string fallbackCommandsJson;
 @property (nonatomic, assign) BOOL useMetal;
 - (void)setupRenderer;
+- (void)syncMetalDrawableSize;
 - (void)renderMetalFrame;
 - (void)refreshCursorAt:(NSPoint)pt;
 @end
@@ -158,6 +175,9 @@ fragment float4 meme_ui_fragment(
     NSTrackingArea *_trackingArea;
     BOOL _atlasUploaded;
     uint64_t _atlasVersion;
+    MemeAppleHost::MemeApple3DRenderer _3d;
+    bool _3dReady;
+    bool _cursorHiddenByLock;
 }
 
 - (BOOL)isFlipped { return YES; }
@@ -170,6 +190,8 @@ fragment float4 meme_ui_fragment(
 - (void)setupRenderer {
     _useMetal = NO;
     _atlasUploaded = NO;
+    [self setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
+    MemeAppleHost::installAudioHook();
     _device = MTLCreateSystemDefaultDevice();
     if (!_device) return;
 
@@ -222,6 +244,22 @@ fragment float4 meme_ui_fragment(
     _metalLayer.drawableSize = CGSizeMake(std::max(1.0, self.bounds.size.width * scale), std::max(1.0, self.bounds.size.height * scale));
     self.wantsLayer = YES;
     self.layer = _metalLayer;
+    _3dReady = _3d.init(_device);
+    _cursorHiddenByLock = false;
+    MemeAppleHost::installAudioHook();
+    if (_session) {
+        _session->setPointerLockHook = [self](bool locked) -> bool {
+            CGAssociateMouseAndMouseCursorPosition(locked ? false : true);
+            if (locked && !_cursorHiddenByLock) {
+                [NSCursor hide];
+                _cursorHiddenByLock = true;
+            } else if (!locked && _cursorHiddenByLock) {
+                [NSCursor unhide];
+                _cursorHiddenByLock = false;
+            }
+            return true;
+        };
+    }
     _useMetal = YES;
     [_metalLayer setNeedsDisplay];
 }
@@ -238,6 +276,14 @@ fragment float4 meme_ui_fragment(
     [self addTrackingArea:_trackingArea];
 }
 
+- (void)syncMetalDrawableSize {
+    if (_metalLayer) {
+        CGFloat scale = (self.window ? self.window.backingScaleFactor : 2.0);
+        _metalLayer.contentsScale = scale;
+        _metalLayer.drawableSize = CGSizeMake(std::max(1.0, self.bounds.size.width * scale), std::max(1.0, self.bounds.size.height * scale));
+    }
+}
+
 - (void)setFrameSize:(NSSize)newSize {
     [super setFrameSize:newSize];
     if (_metalLayer) {
@@ -252,6 +298,9 @@ fragment float4 meme_ui_fragment(
         _session->needsRender = true;
         if (_sessionMutex) _sessionMutex->unlock();
         if (_onNeedRender && *_onNeedRender) (*_onNeedRender)();
+    }
+    if (_useMetal && [self inLiveResize]) {
+        [self renderMetalFrame];
     }
     [self setNeedsDisplay:YES];
 }
@@ -278,11 +327,17 @@ fragment float4 meme_ui_fragment(
     }
 
     MemeUI::UiMesh meshCopy;
+    std::vector<MemeUI::Gfx3dCameraPass> passesCopy;
     if (_sessionMutex) _sessionMutex->lock();
+    MemeAppleHost::pollGamepads(*_session);
     if (_session->needsRender || _session->lastMesh.vertices.empty()) {
         _session->renderFrame(vw, vh);
     }
     meshCopy = _session->lastMesh;
+    passesCopy = _session->gfxPasses;
+    if (_3dReady && !passesCopy.empty()) {
+        _3d.syncResources(_session->gfxTextures, _session->gfxMeshes);
+    }
     if (_sessionMutex) _sessionMutex->unlock();
 
     uint64_t curAtlasVer = MemeUI::FontAtlas::getAtlasVersion();
@@ -299,13 +354,17 @@ fragment float4 meme_ui_fragment(
         id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
         if (!drawable) return;
 
+        id<MTLCommandBuffer> cmdBuf = [_queue commandBuffer];
+        if (_3dReady && !passesCopy.empty()) {
+            _3d.renderPasses(cmdBuf, drawable.texture, passesCopy);
+        }
+
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = drawable.texture;
-        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].loadAction = (_3dReady && !passesCopy.empty()) ? MTLLoadActionLoad : MTLLoadActionClear;
         pass.colorAttachments[0].clearColor = MTLClearColorMake(0.008, 0.024, 0.09, 1.0);
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
 
-        id<MTLCommandBuffer> cmdBuf = [_queue commandBuffer];
         id<MTLRenderCommandEncoder> enc = [cmdBuf renderCommandEncoderWithDescriptor:pass];
 
         if (!meshCopy.vertices.empty() && !meshCopy.indices.empty()) {
@@ -346,7 +405,7 @@ fragment float4 meme_ui_fragment(
         const char *capPath = std::getenv("MEME_CAPTURE_FRAME");
         static bool s_capturedFrame = false;
         id<MTLTexture> stagingTex = nil;
-        if (capPath && *capPath && !s_capturedFrame && !meshCopy.vertices.empty()) {
+        if (capPath && *capPath && !s_capturedFrame && (!meshCopy.vertices.empty() || !passesCopy.empty())) {
             MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:drawable.texture.pixelFormat
                                                                                           width:drawable.texture.width
                                                                                          height:drawable.texture.height
@@ -564,6 +623,8 @@ fragment float4 meme_ui_fragment(
     try {
         std::unique_lock<std::mutex> lk;
         if (_sessionMutex) lk = std::unique_lock<std::mutex>(*_sessionMutex);
+        _session->input.mouseDeltaX += static_cast<double>([event deltaX]);
+        _session->input.mouseDeltaY += static_cast<double>([event deltaY]);
         ch = _session->handlePointerMove(static_cast<float>(pt.x), static_cast<float>(pt.y));
     } catch (const std::exception &e) {
         std::cerr << "UI error in mouseMoved: " << e.what() << "\n";
@@ -603,6 +664,8 @@ fragment float4 meme_ui_fragment(
     try {
         std::unique_lock<std::mutex> lk;
         if (_sessionMutex) lk = std::unique_lock<std::mutex>(*_sessionMutex);
+        _session->input.mouseDeltaX += static_cast<double>([event deltaX]);
+        _session->input.mouseDeltaY += static_cast<double>([event deltaY]);
         ch = _session->handlePointerMove(static_cast<float>(pt.x), static_cast<float>(pt.y));
     } catch (const std::exception &e) {
         std::cerr << "UI error in mouseDragged: " << e.what() << "\n";
@@ -704,7 +767,8 @@ fragment float4 meme_ui_fragment(
     try {
         std::unique_lock<std::mutex> lk;
         if (_sessionMutex) lk = std::unique_lock<std::mutex>(*_sessionMutex);
-        ch = _session->handleKeyEvent(kev);
+        _session->input.recordKeyDown(kev.key);
+        ch = _session->handleKeyEvent(kev) || _session->isImmediateMode;
     } catch (const std::exception &e) {
         std::cerr << "UI error in keyDown: " << e.what() << "\n";
     } catch (...) {}
@@ -718,7 +782,39 @@ fragment float4 meme_ui_fragment(
     }
 }
 
+- (void)keyUp:(NSEvent *)event {
+    if (!_session) return;
+    std::string k = MemeMacHostInternal::mapCocoaKey(event);
+    std::unique_lock<std::mutex> lk;
+    if (_sessionMutex) lk = std::unique_lock<std::mutex>(*_sessionMutex);
+    _session->input.recordKeyUp(k);
+    _session->needsRender = true;
+}
+
+- (void)flagsChanged:(NSEvent *)event {
+    if (!_session) return;
+    NSEventModifierFlags mods = [event modifierFlags];
+    std::unique_lock<std::mutex> lk;
+    if (_sessionMutex) lk = std::unique_lock<std::mutex>(*_sessionMutex);
+    auto syncMod = [&](NSEventModifierFlags flag, const char *kname) {
+        bool down = (mods & flag) != 0;
+        bool was = _session->input.downKeys.count(kname) > 0;
+        if (down && !was) _session->input.recordKeyDown(kname);
+        else if (!down && was) _session->input.recordKeyUp(kname);
+    };
+    syncMod(NSEventModifierFlagShift, "Shift");
+    syncMod(NSEventModifierFlagControl, "Control");
+    syncMod(NSEventModifierFlagOption, "Alt");
+    syncMod(NSEventModifierFlagCommand, "Meta");
+}
+
 - (void)dealloc {
+    if (_cursorHiddenByLock) {
+        CGAssociateMouseAndMouseCursorPosition(true);
+        [NSCursor unhide];
+        _cursorHiddenByLock = false;
+    }
+    _3d.destroy();
     if (_trackingArea) { MEME_OBJC_RELEASE(_trackingArea); _trackingArea = nil; }
     MEME_OBJC_RELEASE(_atlasTex);
     MEME_OBJC_RELEASE(_pipeline);
@@ -733,11 +829,43 @@ fragment float4 meme_ui_fragment(
 
 @interface MemeMacWindowDelegate : NSObject <NSWindowDelegate>
 @property (nonatomic, assign) bool *openFlag;
+@property (nonatomic, assign) MemeUI::UiSession *session;
+@property (nonatomic, assign) MemeNativeGpuView *gpuView;
+@property (nonatomic, assign) std::function<void()> *onNeedRender;
 @end
 
 @implementation MemeMacWindowDelegate
+- (void)windowDidResize:(NSNotification *)notification {
+    NSWindow *w = [notification object];
+    NSView *cv = w ? [w contentView] : nil;
+    NSSize sz = cv ? [cv bounds].size : NSMakeSize(0, 0);
+    if (_session && sz.width > 1 && sz.height > 1) {
+        _session->input.viewportW = static_cast<float>(sz.width);
+        _session->input.viewportH = static_cast<float>(sz.height);
+        _session->needsRender = true;
+    }
+    if (_gpuView) {
+        [_gpuView syncMetalDrawableSize];
+        if (_onNeedRender && *_onNeedRender) (*_onNeedRender)();
+        [_gpuView renderMetalFrame];
+    }
+}
+- (void)windowDidEndLiveResize:(NSNotification *)notification {
+    [self windowDidResize:notification];
+}
+- (void)windowDidResignKey:(NSNotification *)notification {
+    (void)notification;
+    if (_session && _session->input.pointerLocked) {
+        _session->input.pointerLocked = false;
+        if (_session->setPointerLockHook) _session->setPointerLockHook(false);
+    }
+}
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
+    if (_session && _session->input.pointerLocked) {
+        _session->input.pointerLocked = false;
+        if (_session->setPointerLockHook) _session->setPointerLockHook(false);
+    }
     if (_openFlag) *_openFlag = false;
 }
 @end
@@ -763,6 +891,7 @@ inline void bindMacClipboard(UiSession &session) {
 }
 
 inline void bindMacNativeHooks(UiSession &session, NSWindow *win, NSView *view) {
+    MemeAppleHost::installAudioHook();
     auto &h = MemeNative::hooks();
     h.dispatchMainThread = [](std::function<void()> fn) {
         if (std::getenv("MEME_HEADLESS") != nullptr) { if (fn) fn(); return; }
@@ -983,7 +1112,7 @@ inline void bindMacNativeHooks(UiSession &session, NSWindow *win, NSView *view) 
     h.setWindowSize = [win](int w, int hSz) -> bool {
         if (!win) return false;
         dispatch_async(dispatch_get_main_queue(), ^{
-            [win setContentSize:NSMakeSize(std::max(160, w), std::max(120, hSz))];
+            [win setContentSize:NSMakeSize(std::max(480, w), std::max(320, hSz))];
         });
         return true;
     };
@@ -1200,6 +1329,8 @@ inline int runMacNativeApp(const std::string &title, UiSession &session, int wid
                                   NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable;
         NSWindow *win = [[NSWindow alloc] initWithContentRect:frame styleMask:style backing:NSBackingStoreBuffered defer:NO];
         [win setReleasedWhenClosed:NO];
+        [win setContentMinSize:NSMakeSize(480, 320)];
+        [win setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
         NSString *nsTitle = [NSString stringWithUTF8String:title.c_str()];
         [win setTitle:(nsTitle ? nsTitle : @"MEME-UI")];
         [win setBackgroundColor:MemeMacHostInternal::nsColorFromHex("#09090b", 1.0f)];
@@ -1208,7 +1339,7 @@ inline int runMacNativeApp(const std::string &title, UiSession &session, int wid
         bool isOpen = true;
         MemeMacWindowDelegate *del = [[MemeMacWindowDelegate alloc] init];
         del.openFlag = &isOpen;
-        [win setDelegate:del];
+        del.session = &session;
 
         std::function<void()> onRender = [&session, width, height, customRenderFn]() {
             if (customRenderFn) {
@@ -1221,9 +1352,13 @@ inline int runMacNativeApp(const std::string &title, UiSession &session, int wid
         };
 
         MemeNativeGpuView *view = [[MemeNativeGpuView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+        [view setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
         view.session = &session;
         view.onNeedRender = &onRender;
         [view setupRenderer];
+        del.gpuView = view;
+        del.onNeedRender = &onRender;
+        [win setDelegate:del];
         bindMacNativeHooks(session, win, view);
         [win setContentView:view];
         [win makeFirstResponder:view];
@@ -1235,10 +1370,18 @@ inline int runMacNativeApp(const std::string &title, UiSession &session, int wid
         [view renderMetalFrame];
         [view setNeedsDisplay:YES];
 
+        CFAbsoluteTime lastFrameSec = CFAbsoluteTimeGetCurrent();
         while (isOpen) {
             @autoreleasepool {
+                double targetIntervalSec = (session.targetFps > 0)
+                    ? (1.0 / static_cast<double>(std::clamp(session.targetFps, 1, 240)))
+                    : (session.isImmediateMode ? 0.001 : 0.016);
+                CFAbsoluteTime nowBeforeWait = CFAbsoluteTimeGetCurrent();
+                double waitSec = (session.targetFps > 0)
+                    ? std::max(0.0, targetIntervalSec - (nowBeforeWait - lastFrameSec))
+                    : (session.isImmediateMode ? 0.001 : 0.016);
                 NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                                 untilDate:[NSDate dateWithTimeIntervalSinceNow:0.016]
+                                                 untilDate:[NSDate dateWithTimeIntervalSinceNow:waitSec]
                                                     inMode:NSDefaultRunLoopMode
                                                    dequeue:YES];
                 while (ev) {
@@ -1249,12 +1392,20 @@ inline int runMacNativeApp(const std::string &title, UiSession &session, int wid
                                               dequeue:YES];
                 }
                 [NSApp updateWindows];
-                if (session.tick(16.0) || session.isImmediateMode || session.needsRender) {
+                if (!isOpen) break;
+                CFAbsoluteTime nowSec = CFAbsoluteTimeGetCurrent();
+                if (session.targetFps > 0 && (nowSec - lastFrameSec) < targetIntervalSec - 0.0005) {
+                    continue;
+                }
+                double dtMs = std::clamp((nowSec - lastFrameSec) * 1000.0, 1.0, 50.0);
+                lastFrameSec = nowSec;
+                if (session.tick(dtMs) || session.isImmediateMode || session.needsRender) {
                     onRender();
-                    [view setNeedsDisplay:YES];
+                    [view renderMetalFrame];
                 }
             }
         }
+        session.setPointerLockHook = nullptr;
         MEME_OBJC_RELEASE(del);
         MEME_OBJC_RELEASE(view);
         MEME_OBJC_RELEASE(win);

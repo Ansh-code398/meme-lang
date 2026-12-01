@@ -1,0 +1,419 @@
+// apps/memecraft/src/textures.meme
+// 100% Procedural 256x256 RGBA Block Atlas + 256x256 Crack/UI Overlay Atlas
+// Zero external image files.
+
+import "math";
+
+let TILE_SUN = 37;
+let TILE_MOON = 38;
+let TILE_CLOUD = 39;
+let TILE_PLANK_TRIM = 40;
+
+fn clamp255(v) {
+    if (v < 0) { return 0; }
+    if (v > 255) { return 255; }
+    return v;
+}
+
+fn pxHash(x, y, s) {
+    let h = ((x * 73856093) ^ (y * 19349663) ^ (s * 83492791)) & 2147483647;
+    h = ((h ^ (h >> 13)) * 1274126177) & 2147483647;
+    return (h >> 16) & 255;
+}
+
+fn setPx(buf, col, row, px, py, r, g, b, a) {
+    let x = col * 16 + px;
+    let y = row * 16 + py;
+    let off = (y * 256 + x) * 4;
+    buf.write_u8(off, clamp255(r));
+    buf.write_u8(off + 1, clamp255(g));
+    buf.write_u8(off + 2, clamp255(b));
+    buf.write_u8(off + 3, clamp255(a));
+}
+
+fn buildBlockAtlasBytes() {
+    let buf = bytes(262144);
+    for tile in 0..41 {
+        let col = tile % 16;
+        let row = math.floor(tile / 16);
+        for py in 0..16 {
+            let yOff = (row * 16 + py) * 256 + col * 16;
+            for px in 0..16 {
+                let h = ((px * 73856093) ^ (py * 19349663) ^ (tile * 83492791)) & 2147483647;
+                h = ((h ^ (h >> 13)) * 1274126177) & 2147483647;
+                let hv = (h >> 16) & 255;
+                let n = (hv % 36) - 18;
+                let fine = (hv & 15) - 8;
+                let r = 128;
+                let g = 128;
+                let b = 128;
+                let a = 255;
+
+                if (tile == 0) {
+                    // Grass top
+                    r = 84 + n;
+                    g = 156 + n + fine;
+                    b = 58 + fine;
+                    if (((px + py * 3) % 7) == 0 && fine > 0) {
+                        r = r - 14; g = g + 14;
+                    }
+                } else if (tile == 1) {
+                    // Grass side
+                    let fringe = 3 + (pxHash(px, 0, 11) % 3);
+                    if (py < fringe) {
+                        r = 82 + n;
+                        g = 152 + n;
+                        b = 56 + fine;
+                    } else {
+                        r = 124 + n;
+                        g = 88 + n;
+                        b = 58 + fine;
+                    }
+                } else if (tile == 2) {
+                    // Dirt
+                    r = 124 + n;
+                    g = 86 + n;
+                    b = 56 + fine;
+                    if (pxHash(px, py, 202) > 228) {
+                        r = 96; g = 66; b = 42;
+                    }
+                } else if (tile == 3) {
+                    // Stone
+                    let band = ((py % 4) == 1) ? -10 : 0;
+                    r = 126 + n + band;
+                    g = 128 + n + band;
+                    b = 132 + n + band;
+                } else if (tile == 4) {
+                    // Cobblestone
+                    let seam = (px == 0 || py == 0 || (py == 8) || (px == 8 && py < 8) || (px == 4 && py >= 8) || (px == 12 && py >= 8));
+                    if (seam) {
+                        r = 72; g = 74; b = 78;
+                    } else {
+                        let stoneVar = (pxHash(math.floor(px / 4), math.floor(py / 4), 44) % 28) - 14;
+                        r = 120 + stoneVar + fine;
+                        g = 122 + stoneVar + fine;
+                        b = 126 + stoneVar + fine;
+                    }
+                } else if (tile == 5) {
+                    // Oak Log top (rings)
+                    let dx = math.abs(px - 7.5);
+                    let dy = math.abs(py - 7.5);
+                    let dist = math.floor(math.max(dx, dy));
+                    if (dist >= 7) {
+                        r = 94 + fine; g = 64 + fine; b = 38;
+                    } else if ((dist % 2) == 0) {
+                        r = 176 + fine; g = 138 + fine; b = 88;
+                    } else {
+                        r = 148 + fine; g = 110 + fine; b = 66;
+                    }
+                } else if (tile == 6) {
+                    // Oak Log side (bark)
+                    let furrow = ((px % 3) == 0) ? -20 : 6;
+                    r = 98 + furrow + fine;
+                    g = 68 + furrow + fine;
+                    b = 40 + furrow;
+                } else if (tile == 7) {
+                    // Oak Leaves (cutout)
+                    let hole = pxHash(px, py, 77);
+                    if (hole < 52) {
+                        r = 20; g = 40; b = 18; a = 0;
+                    } else {
+                        r = 58 + n;
+                        g = 132 + n + fine;
+                        b = 46 + fine;
+                        a = 255;
+                    }
+                } else if (tile == 8) {
+                    // Oak Planks
+                    let bSeam = (py == 0 || py == 4 || py == 8 || py == 12) || (px == 0 && py < 8) || (px == 8 && py >= 8);
+                    if (bSeam) {
+                        r = 118; g = 82; b = 46;
+                    } else {
+                        let rowShade = (math.floor(py / 4) % 2 == 0) ? 8 : -6;
+                        r = 178 + rowShade + fine;
+                        g = 136 + rowShade + fine;
+                        b = 84 + rowShade;
+                    }
+                } else if (tile == 9) {
+                    // Sand
+                    let ripple = ((py % 4) == 0) ? 8 : -4;
+                    r = 220 + ripple + fine;
+                    g = 204 + ripple + fine;
+                    b = 148 + fine;
+                } else if (tile == 10) {
+                    // Glass (cutout frame + faint specular glint)
+                    let border = (px == 0 || px == 15 || py == 0 || py == 15);
+                    let glint = ((px + py) == 5 || (px + py) == 22) && px > 2 && px < 13;
+                    if (border) {
+                        r = 205; g = 235; b = 248; a = 255;
+                    } else if (glint) {
+                        r = 238; g = 250; b = 255; a = 220;
+                    } else {
+                        r = 160; g = 215; b = 240; a = 0;
+                    }
+                } else if (tile == 11) {
+                    // Water (translucent)
+                    let crest = (((px + py) % 6) == 0) ? 26 : 0;
+                    r = 40 + crest;
+                    g = 118 + crest + fine;
+                    b = 224 + fine;
+                    a = 168;
+                } else if (tile == 12 || tile == 13 || tile == 14) {
+                    // Coal / Iron / Diamond Ores on Stone
+                    let spot = pxHash(math.floor(px / 2), math.floor(py / 2), tile * 13);
+                    let edge = (px >= 2 && px <= 13 && py >= 2 && py <= 13);
+                    if (edge && spot > 195) {
+                        if (tile == 12) {
+                            r = 34 + fine; g = 36 + fine; b = 40;
+                        } else if (tile == 13) {
+                            r = 212 + fine; g = 162 + fine; b = 128;
+                        } else {
+                            r = 68 + fine; g = 232; b = 238;
+                        }
+                    } else {
+                        r = 124 + n; g = 126 + n; b = 130 + n;
+                    }
+                } else if (tile == 15) {
+                    // Crafting Table top (3x3 grid)
+                    let grid = (px == 0 || px == 5 || px == 10 || px == 15 || py == 0 || py == 5 || py == 10 || py == 15);
+                    if (grid) {
+                        r = 86; g = 52; b = 28;
+                    } else {
+                        r = 172 + fine; g = 124 + fine; b = 74;
+                    }
+                } else if (tile == 16) {
+                    // Crafting Table side
+                    if (py < 3 || py > 13 || px == 0 || px == 15) {
+                        r = 112 + fine; g = 74 + fine; b = 42;
+                    } else if (px >= 4 && px <= 11 && py >= 5 && py <= 10) {
+                        r = 152; g = 158; b = 168;
+                    } else {
+                        r = 172 + fine; g = 128 + fine; b = 78;
+                    }
+                } else if (tile == 17) {
+                    // Furnace side/top
+                    let bdr = (px == 0 || py == 0 || px == 15 || py == 15 || py == 8);
+                    if (bdr) {
+                        r = 88; g = 90; b = 94;
+                    } else {
+                        r = 138 + fine; g = 140 + fine; b = 144 + fine;
+                    }
+                } else if (tile == 18) {
+                    // Furnace front (hearth glow)
+                    if (px >= 4 && px <= 11 && py >= 9 && py <= 13) {
+                        r = 248; g = 136 + (py % 2) * 45; b = 34;
+                    } else if (px >= 3 && px <= 12 && py >= 3 && py <= 6) {
+                        r = 52; g = 54; b = 58;
+                    } else {
+                        r = 130 + fine; g = 132 + fine; b = 136 + fine;
+                    }
+                } else if (tile == 19) {
+                    // Torch (cutout centered stalk + flame)
+                    if (px >= 6 && px <= 9 && py >= 2 && py <= 5) {
+                        r = 255; g = (py <= 3) ? 236 : 168; b = 48; a = 255;
+                    } else if (px >= 7 && px <= 8 && py >= 6 && py <= 15) {
+                        r = 142 + fine; g = 98 + fine; b = 52; a = 255;
+                    } else {
+                        r = 0; g = 0; b = 0; a = 0;
+                    }
+                } else if (tile == 20) {
+                    // Bedrock
+                    let v = (pxHash(px, py, 200) % 56);
+                    r = 34 + v; g = 34 + v; b = 38 + v;
+                } else if (tile == 21) {
+                    // Lava
+                    let hot = pxHash(math.floor(px / 2), math.floor(py / 2), 210);
+                    if (hot > 175) {
+                        r = 255; g = 224; b = 64;
+                    } else {
+                        r = 236 + fine; g = 96 + n; b = 20;
+                    }
+                } else if (tile == 22) {
+                    // Snow top
+                    r = 238 + fine; g = 244 + fine; b = 254;
+                } else if (tile == 23) {
+                    // Snow grass side
+                    if (py < 4 + (px % 2)) {
+                        r = 238 + fine; g = 244 + fine; b = 254;
+                    } else {
+                        r = 122 + n; g = 86 + n; b = 56 + fine;
+                    }
+                } else if (tile == 24) {
+                    // Sandstone
+                    let str = (py == 3 || py == 4 || py == 10) ? -14 : 4;
+                    r = 214 + str + fine; g = 194 + str + fine; b = 138 + str;
+                } else if (tile == 25) {
+                    // Wool White
+                    r = 232 + fine; g = 230 + fine; b = 224 + fine;
+                } else if (tile == 26) {
+                    // Brick
+                    let mort = (py % 4 == 0) || ((math.floor(py / 4) % 2 == 0) && (px % 8 == 0)) || ((math.floor(py / 4) % 2 == 1) && ((px + 4) % 8 == 0));
+                    if (mort) {
+                        r = 212; g = 208; b = 198;
+                    } else {
+                        r = 174 + fine; g = 78 + fine; b = 62;
+                    }
+                } else if (tile == 27) {
+                    // Clay
+                    r = 152 + fine; g = 160 + fine; b = 176 + fine;
+                } else if (tile == 28) {
+                    // Mob neutral highlight/body tint
+                    r = 240 + fine; g = 236 + fine; b = 232 + fine;
+                } else if (tile == 29) {
+                    // Chest front (latch + dark seam)
+                    let border = (px == 0 || px == 15 || py == 0 || py == 15 || py == 5);
+                    let latch = (px >= 6 && px <= 9 && py >= 4 && py <= 7);
+                    if (latch) {
+                        r = (py <= 5) ? 236 : 168; g = (py <= 5) ? 236 : 168; b = (py <= 5) ? 240 : 176;
+                    } else if (border) {
+                        r = 68; g = 44; b = 22;
+                    } else {
+                        r = 172 + fine; g = 122 + fine; b = 64;
+                    }
+                } else if (tile == 30) {
+                    // Chest side
+                    let border = (px == 0 || px == 15 || py == 0 || py == 15 || py == 5);
+                    if (border) {
+                        r = 68; g = 44; b = 22;
+                    } else {
+                        r = 166 + fine; g = 116 + fine; b = 60;
+                    }
+                } else if (tile == 31) {
+                    // Chest top
+                    let border = (px == 0 || px == 15 || py == 0 || py == 15);
+                    if (border) {
+                        r = 72; g = 48; b = 24;
+                    } else {
+                        r = 176 + fine; g = 126 + fine; b = 68;
+                    }
+                } else if (tile == 32) {
+                    // TNT side (red staves + white band + TNT pixel letters)
+                    let isBand = (py >= 5 && py <= 10);
+                    let t1 = (py == 6 && px >= 2 && px <= 4) || (px == 3 && py >= 6 && py <= 9);
+                    let nLet = ((px == 6 || px == 9) && py >= 6 && py <= 9) || (px == 7 && py == 7) || (px == 8 && py == 8);
+                    let t2 = (py == 6 && px >= 11 && px <= 13) || (px == 12 && py >= 6 && py <= 9);
+                    if (t1 || nLet || t2) {
+                        r = 24; g = 24; b = 28;
+                    } else if (isBand) {
+                        r = 244 + fine; g = 244 + fine; b = 240 + fine;
+                    } else {
+                        let stave = ((px % 4) == 0) ? -20 : 6;
+                        r = 208 + stave + fine; g = 48 + fine; b = 38;
+                    }
+                } else if (tile == 33) {
+                    // TNT top (radial bundle + center fuse)
+                    if (px >= 6 && px <= 9 && py >= 6 && py <= 9) {
+                        r = 46; g = 46; b = 50;
+                        if (px == 7 && py == 7) { r = 245; g = 210; b = 72; }
+                    } else if (px == 0 || px == 15 || py == 0 || py == 15) {
+                        r = 136; g = 34; b = 28;
+                    } else {
+                        let ring = ((px + py) % 3 == 0) ? -14 : 6;
+                        r = 198 + ring + fine; g = 52 + fine; b = 42;
+                    }
+                } else if (tile == 34) {
+                    // TNT bottom
+                    if (px == 0 || px == 15 || py == 0 || py == 15) {
+                        r = 120; g = 32; b = 26;
+                    } else {
+                        r = 176 + fine; g = 48 + fine; b = 38;
+                    }
+                } else if (tile == 35) {
+                    // Oak Door (cutout upper window + plank panels + handle)
+                    let winL = (px >= 3 && px <= 6 && py >= 3 && py <= 6);
+                    let winR = (px >= 9 && px <= 12 && py >= 3 && py <= 6);
+                    if (winL || winR) {
+                        r = 0; g = 0; b = 0; a = 0;
+                    } else if (px >= 12 && px <= 13 && py >= 8 && py <= 9) {
+                        r = 42; g = 44; b = 48;
+                    } else if (px <= 1 || px >= 14 || py <= 1 || py >= 14 || py == 7 || py == 8 || px == 7 || px == 8) {
+                        r = 132 + fine; g = 92 + fine; b = 48;
+                    } else {
+                        r = 172 + fine; g = 128 + fine; b = 72;
+                    }
+                } else if (tile == 36) {
+                    // Ladder rungs (cutout)
+                    let rail = (px == 2 || px == 3 || px == 12 || px == 13);
+                    let rung = ((py == 2 || py == 3 || py == 6 || py == 7 || py == 10 || py == 11 || py == 14 || py == 15) && px >= 2 && px <= 13);
+                    if (rail || rung) {
+                        let shade = (px == 2 || px == 12 || py == 2 || py == 6 || py == 10 || py == 14) ? 14 : -8;
+                        r = 164 + shade + fine; g = 118 + shade + fine; b = 64 + shade;
+                        a = 255;
+                    } else {
+                        r = 0; g = 0; b = 0; a = 0;
+                    }
+                } else if (tile == 37) {
+                    // Sun
+                    if (px >= 3 && px <= 12 && py >= 3 && py <= 12) {
+                        r = 255; g = 250; b = 205;
+                    } else {
+                        r = 253; g = 220; b = 72;
+                    }
+                } else if (tile == 38) {
+                    // Moon
+                    let crater = ((px >= 4 && px <= 6 && py >= 4 && py <= 6) || (px >= 10 && px <= 12 && py >= 9 && py <= 11));
+                    if (crater) {
+                        r = 156; g = 186; b = 224;
+                    } else {
+                        r = 228 + fine; g = 238 + fine; b = 254;
+                    }
+                } else if (tile == 39) {
+                    // Cloud
+                    let bot = (py >= 12) ? -14 : 0;
+                    r = 248 + bot; g = 250 + bot; b = 255 + bot; a = 236;
+                } else if (tile == 40) {
+                    // Slab / Stair plank trim
+                    if (py == 0 || py == 7 || py == 8 || py == 15) {
+                        r = 108; g = 74; b = 38;
+                    } else if (py == 1 || py == 9) {
+                        r = 208 + fine; g = 164 + fine; b = 106;
+                    } else {
+                        r = 178 + fine; g = 134 + fine; b = 80;
+                    }
+                }
+
+                let off = (yOff + px) * 4;
+                buf.write_u8(off, (r < 0) ? 0 : ((r > 255) ? 255 : r));
+                buf.write_u8(off + 1, (g < 0) ? 0 : ((g > 255) ? 255 : g));
+                buf.write_u8(off + 2, (b < 0) ? 0 : ((b > 255) ? 255 : b));
+                buf.write_u8(off + 3, (a < 0) ? 0 : ((a > 255) ? 255 : a));
+            }
+        }
+    }
+    return buf;
+}
+
+fn buildCrackAtlasBytes() {
+    let buf = bytes(262144);
+    for stage in 0..10 {
+        let sx = stage * 16;
+        for py in 0..16 {
+            for px in 0..16 {
+                let off = (py * 256 + sx + px) * 4;
+                let dx = math.abs(px - 7.5);
+                let dy = math.abs(py - 7.5);
+                let radial = dx + dy;
+                let vein = ((px * 31 + py * 17) % 10);
+                if (vein <= stage && radial <= (stage + 2) * 1.45) {
+                    buf.write_u8(off, 18);
+                    buf.write_u8(off + 1, 18);
+                    buf.write_u8(off + 2, 18);
+                    buf.write_u8(off + 3, 215);
+                }
+            }
+        }
+    }
+    // Tile 10 (x=160..176, y=0..16): subtle selection outline border
+    for py in 0..16 {
+        for px in 0..16 {
+            if (px == 0 || px == 15 || py == 0 || py == 15) {
+                let off = (py * 256 + 160 + px) * 4;
+                buf.write_u8(off, 255);
+                buf.write_u8(off + 1, 255);
+                buf.write_u8(off + 2, 255);
+                buf.write_u8(off + 3, 190);
+            }
+        }
+    }
+    return buf;
+}

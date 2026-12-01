@@ -1,0 +1,2039 @@
+// apps/memecraft/src/main.meme
+// MEMEcraft — Authentic Minecraft Voxel Sandbox & Survival World (Infinite Streaming, Clouds/Sun/Moon, Held Swing, Particles, Drops, Chests, TNT, Doors, Tool Durability)
+
+import "egui";
+import "math";
+import "native";
+import "./blocks.meme" as blocks;
+import "./noise.meme" as noise;
+import "./textures.meme" as textures;
+import "./world.meme" as world;
+import "./mesher.meme" as mesher;
+import "./physics.meme" as physics;
+import "./raycast.meme" as raycast;
+import "./controls.meme" as controls;
+import "./survival.meme" as survival;
+import "./audio.meme" as audio;
+import "./save.meme" as save;
+import "./icons.meme" as icons;
+
+let g_initDone = jhooth;
+let g_world = nalla;
+let g_blockTex = 0;
+let g_crackTex = 0;
+let g_outlineMesh = 0;
+let g_crackMesh = 0;
+let g_handMesh = 0;
+let g_sunMesh = 0;
+let g_moonMesh = 0;
+let g_cloudQuadMesh = 0;
+let g_cloudSlabMesh = 0;
+let g_tntFlashMesh = 0;
+let g_partDefaultMesh = 0;
+let g_mobMeshes = nalla;
+let g_itemMeshCache = {};
+let g_lastCrackStage = -1;
+let g_chunkMeshes = {};     // key -> {"m0", "m1", "m2", "has0", "has1", "has2"}
+let g_chunkMeshKeys = [];
+
+let g_player = nalla;
+let g_inv = nalla;
+let g_craftGrid = nalla;
+let g_cursorItem = {"id": 0, "count": 0, "dur": 0};
+let g_furnace = nalla;
+let g_activeChestPos = [0, 0, 0];
+let g_activeChestInv = nalla;
+let g_mobs = [];
+let g_drops = [];
+let g_particles = [];
+let g_tnts = [];
+let g_audio = nalla;
+let g_ctrl = nalla;
+let g_cfg = nalla;
+
+let g_uiScreen = "title"; // "title", "worlds", "create_world", "settings", "play", "inv", "table", "furnace", "chest", "pause", "dead"
+let g_settingsReturn = "title";
+let g_worldList = [];
+let g_selWorldIdx = 0;
+let g_activeWorldId = "default";
+let g_activeWorldName = "My World";
+let g_newWorldName = "New World";
+let g_newWorldSeed = "";
+let g_newWorldCreative = jhooth;
+let g_creativeTab = 0; // 0=All, 1=Building, 2=Tools & Food
+let g_recipePage = 0;
+
+let g_modeCreative = jhooth;
+let g_hotbarIdx = 0;
+let g_todSec = 35.0; // 0..240s cycle
+let g_clockSec = 0.0;
+let g_panoYaw = 0.25;
+let g_fpsSmooth = 60.0;
+let g_fovCur = 72.0;
+let g_swingAnim = 0.0;
+let g_walkBob = 0.0;
+let g_bobBlend = 0.0;
+let g_isFullscreen = jhooth;
+let g_mineProgress = 0.0;
+let g_mineBx = -999;
+let g_mineBy = -999;
+let g_mineBz = -999;
+let g_lastSkyBucket = 10;
+let g_burstMesh = 3;
+let g_streamTicks = 0;
+let g_lastStreamCx = 999999;
+let g_lastStreamCz = 999999;
+let g_slotNameTimer = 0.0;
+let g_toastMsg = "";
+let g_toastTimer = 0.0;
+let g_vw = 960.0;
+let g_vh = 640.0;
+
+let g_cloudSeeds = [
+    [-72.0, -54.0, 1.0], [-42.0, 28.0, 1.2], [-18.0, -82.0, 0.9], [16.0, 12.0, 1.3],
+    [48.0, -38.0, 1.1], [74.0, 66.0, 1.0], [-84.0, 74.0, 1.2], [96.0, -76.0, 0.95],
+    [-26.0, 88.0, 1.15], [32.0, 92.0, 1.0], [64.0, 18.0, 1.25], [-58.0, -6.0, 1.1]
+];
+
+fn worldBlockGetter(wx, wy, wz) {
+    return world.getBlock(g_world, wx, wy, wz);
+}
+
+fn worldHasChunkAt(wx, wz) {
+    return world.hasChunkAt(g_world, wx, wz);
+}
+
+fn showToast(msg) {
+    g_toastMsg = msg;
+    g_toastTimer = 2.0;
+}
+
+fn playUiClick() {
+    if (g_audio != nalla) {
+        audio.playSfx(g_audio, "click", 0.65, 1.0);
+    }
+}
+
+fn applyWindowPreset(presetIdx) {
+    let sizes = [[854, 480], [1040, 720], [1280, 720], [1600, 900]];
+    let idx = math.clamp(presetIdx, 0, 3);
+    native.window.setSize(sizes[idx][0], sizes[idx][1]);
+}
+
+fn windowPresetLabel(presetIdx) {
+    if (presetIdx == 0) { return "854x480"; }
+    if (presetIdx == 2) { return "1280x720"; }
+    if (presetIdx == 3) { return "1600x900"; }
+    return "1040x720";
+}
+
+fn computeSkyState(tod) {
+    let ang = (tod / 240.0) * 6.283185;
+    let sun = math.sin(ang);
+    let dayFrac = math.clamp((sun + 0.25) / 1.25, 0.0, 1.0);
+    let skyMult = 0.24 + 0.76 * dayFrac;
+    let sr = 0.05 + 0.36 * dayFrac;
+    let sg = 0.08 + 0.56 * dayFrac;
+    let sb = 0.16 + 0.78 * dayFrac;
+    return {"mult": skyMult, "r": sr, "g": sg, "b": sb, "isNight": dayFrac < 0.28};
+}
+
+fn getDropItemMesh(id) {
+    if (id <= 0) { return g_handMesh; }
+    let k = string(id);
+    if (g_itemMeshCache.has(k)) { return g_itemMeshCache[k]; }
+    let m = 0;
+    if (blocks.isPlaceable(id)) {
+        m = mesher.createBlockItemMesh(id);
+    } else if (id == blocks.ITEM_STICK) {
+        m = mesher.createMobPartMesh(0.14, 0.80, 0.14, 28, 168, 114, 58, 255);
+    } else if (id == blocks.ITEM_COAL) {
+        m = mesher.createMobPartMesh(0.44, 0.44, 0.44, 28, 42, 44, 48, 255);
+    } else if (id == blocks.ITEM_IRON_INGOT) {
+        m = mesher.createMobPartMesh(0.48, 0.24, 0.30, 28, 224, 228, 234, 255);
+    } else if (id == blocks.ITEM_DIAMOND) {
+        m = mesher.createMobPartMesh(0.40, 0.44, 0.40, 28, 64, 228, 240, 255);
+    } else if (id == blocks.ITEM_RAW_PORK) {
+        m = mesher.createMobPartMesh(0.52, 0.22, 0.36, 28, 244, 134, 166, 255);
+    } else if (id == blocks.ITEM_COOKED_PORK) {
+        m = mesher.createMobPartMesh(0.52, 0.22, 0.36, 28, 168, 98, 36, 255);
+    } else if (id == blocks.ITEM_APPLE) {
+        m = mesher.createMobPartMesh(0.42, 0.44, 0.42, 28, 224, 42, 42, 255);
+    } else if (id == blocks.ITEM_STONE_PICK || id == blocks.ITEM_STONE_SWORD) {
+        m = mesher.createMobPartMesh(0.18, 0.78, 0.26, 28, 152, 156, 164, 255);
+    } else if (id == blocks.ITEM_IRON_PICK || id == blocks.ITEM_IRON_SWORD) {
+        m = mesher.createMobPartMesh(0.18, 0.78, 0.26, 28, 226, 232, 240, 255);
+    } else {
+        m = mesher.createMobPartMesh(0.18, 0.78, 0.26, 28, 180, 126, 66, 255);
+    }
+    g_itemMeshCache[k] = m;
+    return m;
+}
+
+fn spawnDropEntity(id, count, dur, x, y, z, vx, vy, vz, delay) {
+    if (id <= 0 || count <= 0) { return; }
+    if (g_drops.length() >= 80) {
+        g_drops.remove(0);
+    }
+    g_drops.push({
+        "id": id,
+        "count": count,
+        "dur": dur,
+        "x": x,
+        "y": y,
+        "z": z,
+        "vx": vx,
+        "vy": vy,
+        "vz": vz,
+        "age": 0.0,
+        "pickupDelay": delay
+    });
+}
+
+fn spawnBlockParticles(bx, by, bz, bid, count, burstPower) {
+    let meshId = (bid > 0 && blocks.isPlaceable(bid)) ? getDropItemMesh(bid) : g_partDefaultMesh;
+    let seedBase = math.floor(g_clockSec * 1000.0) + bx * 31 + by * 17 + bz * 13;
+    for i in 0..count {
+        if (g_particles.length() >= 96) {
+            g_particles.remove(0);
+        }
+        let h1 = noise.hash2(seedBase + i * 7, i + 3, 19) - 0.5;
+        let h2 = noise.hash2(i + 5, seedBase + i * 11, 37);
+        let h3 = noise.hash2(seedBase + i * 13, i + 9, 53) - 0.5;
+        g_particles.push({
+            "x": bx + 0.5 + h1 * 0.65,
+            "y": by + 0.5 + (h2 - 0.3) * 0.55,
+            "z": bz + 0.5 + h3 * 0.65,
+            "vx": h1 * burstPower,
+            "vy": (1.4 + h2 * 2.8) * (burstPower * 0.35),
+            "vz": h3 * burstPower,
+            "ttl": 0.45,
+            "scale": 0.11 + (i % 3) * 0.035,
+            "rotY": h1 * 6.28,
+            "meshId": meshId
+        });
+    }
+}
+
+fn stepParticles(dt) {
+    let i = g_particles.length() - 1;
+    while (i >= 0) {
+        let pt = g_particles[i];
+        pt["ttl"] = pt["ttl"] - dt;
+        if (pt["ttl"] <= 0.0) {
+            g_particles.remove(i);
+        } else {
+            pt["vy"] = pt["vy"] - 18.0 * dt;
+            pt["x"] = pt["x"] + pt["vx"] * dt;
+            pt["y"] = pt["y"] + pt["vy"] * dt;
+            pt["z"] = pt["z"] + pt["vz"] * dt;
+            pt["rotY"] = pt["rotY"] + dt * 5.0;
+        }
+        i = i - 1;
+    }
+}
+
+fn drawParticles3D() {
+    for i in 0..g_particles.length() {
+        let pt = g_particles[i];
+        let s = pt["scale"] * math.clamp(pt["ttl"] / 0.22, 0.25, 1.0);
+        egui.gfxDrawMesh(pt["meshId"], g_blockTex, pt["x"], pt["y"], pt["z"], pt["rotY"], s, 0);
+    }
+}
+
+fn stepDrops(dt) {
+    let px = g_player["x"];
+    let py = g_player["y"] + 0.8;
+    let pz = g_player["z"];
+    let i = g_drops.length() - 1;
+    while (i >= 0) {
+        let d = g_drops[i];
+        d["age"] = d["age"] + dt;
+        if (d["pickupDelay"] > 0.0) {
+            d["pickupDelay"] = math.max(0.0, d["pickupDelay"] - dt);
+        }
+        if (d["age"] > 120.0) {
+            g_drops.remove(i);
+            i = i - 1;
+            continue;
+        }
+
+        d["vy"] = math.max(-18.0, d["vy"] - 16.0 * dt);
+        let nx = d["x"] + d["vx"] * dt;
+        let nz = d["z"] + d["vz"] * dt;
+        if (world.hasChunkAt(g_world, nx, nz)) {
+            let bH = world.getBlock(g_world, math.floor(nx), math.floor(d["y"]), math.floor(nz));
+            if (!blocks.isSolid(bH)) {
+                d["x"] = nx;
+                d["z"] = nz;
+            } else {
+                d["vx"] = 0.0;
+                d["vz"] = 0.0;
+            }
+            let ny = d["y"] + d["vy"] * dt;
+            let bF = world.getBlock(g_world, math.floor(d["x"]), math.floor(ny), math.floor(d["z"]));
+            if (blocks.isSolid(bF) && d["vy"] < 0.0) {
+                d["y"] = math.floor(ny) + 1.0;
+                d["vy"] = 0.0;
+                d["vx"] = d["vx"] * 0.72;
+                d["vz"] = d["vz"] * 0.72;
+            } else {
+                d["y"] = ny;
+            }
+        }
+
+        if (d["pickupDelay"] <= 0.0) {
+            let dx = px - d["x"];
+            let dy = py - d["y"];
+            let dz = pz - d["z"];
+            let dist = math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (dist < 2.3 && dist > 0.05) {
+                let pull = math.clamp(dt * 9.0, 0.0, 1.0);
+                d["x"] = d["x"] + dx * pull;
+                d["y"] = d["y"] + dy * pull;
+                d["z"] = d["z"] + dz * pull;
+            }
+            if (dist < 1.5) {
+                let added = survival.giveItemWithDur(g_inv, d["id"], d["count"], d["dur"]);
+                if (added > 0) {
+                    audio.playSfx(g_audio, "pop", 0.7, 1.15);
+                    if (added >= d["count"]) {
+                        g_drops.remove(i);
+                    } else {
+                        d["count"] = d["count"] - added;
+                    }
+                }
+            }
+        }
+        i = i - 1;
+    }
+}
+
+fn drawDrops3D() {
+    for i in 0..g_drops.length() {
+        let d = g_drops[i];
+        let bob = math.sin(d["age"] * 3.4) * 0.08;
+        let m = getDropItemMesh(d["id"]);
+        egui.gfxDrawMesh(m, g_blockTex, d["x"], d["y"] + 0.24 + bob, d["z"], d["age"] * 2.2, 0.28, 0);
+    }
+}
+
+fn igniteTntAt(bx, by, bz, fuseTime) {
+    world.setBlock(g_world, bx, by, bz, blocks.BLOCK_AIR);
+    g_tnts.push({
+        "x": bx + 0.5,
+        "y": by + 0.5,
+        "z": bz + 0.5,
+        "vy": 2.4,
+        "fuse": fuseTime
+    });
+    audio.playSfx(g_audio, "fuse", 0.8, 1.0);
+}
+
+fn explodeTntAt(tx, ty, tz) {
+    audio.playSfx(g_audio, "explode", 0.95, 1.0);
+    let cx = math.floor(tx);
+    let cy = math.floor(ty);
+    let cz = math.floor(tz);
+    spawnBlockParticles(cx, cy, cz, blocks.BLOCK_TNT, 22, 8.5);
+    spawnBlockParticles(cx, cy, cz, blocks.BLOCK_COBBLESTONE, 12, 7.0);
+
+    for dy in -3..4 {
+        for dz in -3..4 {
+            for dx in -3..4 {
+                if (dx * dx + dy * dy + dz * dz <= 10) {
+                    let wx = cx + dx;
+                    let wy = cy + dy;
+                    let wz = cz + dz;
+                    if (wy <= 0 || wy >= world.CHUNK_H) { continue; }
+                    let bid = world.getBlock(g_world, wx, wy, wz);
+                    if (bid == blocks.BLOCK_AIR || bid == blocks.BLOCK_BEDROCK) { continue; }
+                    if (bid == blocks.BLOCK_TNT) {
+                        igniteTntAt(wx, wy, wz, 0.35);
+                    } else {
+                        if (bid == blocks.BLOCK_CHEST) {
+                            let ck = survival.chestKey(wx, wy, wz);
+                            if (g_world["chests"].has(ck)) {
+                                g_world["chests"].remove(ck);
+                            }
+                        }
+                        world.setBlock(g_world, wx, wy, wz, blocks.BLOCK_AIR);
+                        let did = blocks.getDropId(bid);
+                        if (did > 0 && ((wx * 7 + wy * 13 + wz * 19) & 3) == 0) {
+                            spawnDropEntity(did, 1, blocks.getToolMaxDurability(did), wx + 0.5, wy + 0.4, wz + 0.5, (dx * 0.8), 3.4, (dz * 0.8), 0.25);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Blast damage & knockback to player
+    if (!g_modeCreative) {
+        let pdx = g_player["x"] - tx;
+        let pdy = (g_player["y"] + 0.8) - ty;
+        let pdz = g_player["z"] - tz;
+        let pDist = math.sqrt(pdx * pdx + pdy * pdy + pdz * pdz);
+        if (pDist < 6.0) {
+            let falloff = 1.0 - (pDist / 6.0);
+            let dmg = math.max(1, math.floor(falloff * 14.0));
+            g_player["hp"] = math.max(0, g_player["hp"] - dmg);
+            let invD = 1.0 / math.max(0.25, pDist);
+            g_player["vx"] = g_player["vx"] + pdx * invD * 9.0 * falloff;
+            g_player["vy"] = g_player["vy"] + 6.0 * falloff;
+            g_player["vz"] = g_player["vz"] + pdz * invD * 9.0 * falloff;
+            audio.playSfx(g_audio, "hurt", 0.85, 0.9);
+        }
+    }
+
+    // Blast damage & knockback to mobs
+    for mi in 0..g_mobs.length() {
+        let m = g_mobs[mi];
+        if (!m["alive"]) { continue; }
+        let mdx = m["x"] - tx;
+        let mdy = (m["y"] + 0.5) - ty;
+        let mdz = m["z"] - tz;
+        let mDist = math.sqrt(mdx * mdx + mdy * mdy + mdz * mdz);
+        if (mDist < 6.0) {
+            let falloff = 1.0 - (mDist / 6.0);
+            let dmg = math.max(2, math.floor(falloff * 18.0));
+            m["hp"] = m["hp"] - dmg;
+            m["hurtTimer"] = 0.45;
+            let invD = 1.0 / math.max(0.25, mDist);
+            m["vx"] = mdx * invD * 8.0 * falloff;
+            m["vy"] = 5.5 * falloff;
+            m["vz"] = mdz * invD * 8.0 * falloff;
+            if (m["hp"] <= 0) {
+                m["alive"] = jhooth;
+                if (m["kind"] == "pig") {
+                    spawnDropEntity(blocks.ITEM_RAW_PORK, 2, 0, m["x"], m["y"] + 0.4, m["z"], 0.0, 3.0, 0.0, 0.2);
+                } else if (m["kind"] == "sheep") {
+                    spawnDropEntity(blocks.BLOCK_WOOL, 1, 0, m["x"], m["y"] + 0.4, m["z"], 0.0, 3.0, 0.0, 0.2);
+                }
+            }
+        }
+    }
+}
+
+fn stepTnts(dt) {
+    let i = g_tnts.length() - 1;
+    while (i >= 0) {
+        let t = g_tnts[i];
+        t["fuse"] = t["fuse"] - dt;
+        t["vy"] = math.max(-20.0, t["vy"] - 18.0 * dt);
+        let ny = t["y"] + t["vy"] * dt;
+        if (world.hasChunkAt(g_world, t["x"], t["z"])) {
+            let bF = world.getBlock(g_world, math.floor(t["x"]), math.floor(ny - 0.5), math.floor(t["z"]));
+            if (blocks.isSolid(bF) && t["vy"] < 0.0) {
+                t["y"] = math.floor(ny - 0.5) + 1.5;
+                t["vy"] = 0.0;
+            } else {
+                t["y"] = ny;
+            }
+        }
+        if (t["fuse"] <= 0.0) {
+            let ex = t["x"]; let ey = t["y"]; let ez = t["z"];
+            g_tnts.remove(i);
+            explodeTntAt(ex, ey, ez);
+        }
+        i = i - 1;
+    }
+}
+
+fn drawTnts3D() {
+    let tntMesh = getDropItemMesh(blocks.BLOCK_TNT);
+    for i in 0..g_tnts.length() {
+        let t = g_tnts[i];
+        let flash = (math.floor(t["fuse"] * 7.0) % 2) == 0;
+        let sc = 1.0 + math.max(0.0, 3.0 - t["fuse"]) * 0.04;
+        egui.gfxDrawMesh(flash ? g_tntFlashMesh : tntMesh, g_blockTex, t["x"], t["y"], t["z"], 0.0, sc, 0);
+    }
+}
+
+fn destroyAllChunkMeshes() {
+    for i in 0..g_chunkMeshKeys.length() {
+        let k = g_chunkMeshKeys[i];
+        let cm = g_chunkMeshes[k];
+        egui.gfxDestroyMesh(cm["m0"]);
+        egui.gfxDestroyMesh(cm["m1"]);
+        egui.gfxDestroyMesh(cm["m2"]);
+    }
+    g_chunkMeshes = {};
+    g_chunkMeshKeys = [];
+}
+
+fn syncChunkMeshes(skyMult) {
+    let skyBucket = math.floor(skyMult * 10.0);
+    let keys = g_world["chunkKeys"];
+    if (skyBucket != g_lastSkyBucket) {
+        g_lastSkyBucket = skyBucket;
+        for i in 0..keys.length() {
+            g_world["chunks"][keys[i]]["dirty"] = sach;
+        }
+    }
+
+    // Free GPU meshes for evicted chunks
+    let needPrune = jhooth;
+    for i in 0..g_chunkMeshKeys.length() {
+        let k = g_chunkMeshKeys[i];
+        if (!g_world["chunks"].has(k)) {
+            needPrune = sach;
+        }
+    }
+    if (needPrune) {
+        let nextM = {};
+        let nextK = [];
+        for i in 0..g_chunkMeshKeys.length() {
+            let k = g_chunkMeshKeys[i];
+            let cm = g_chunkMeshes[k];
+            if (g_world["chunks"].has(k)) {
+                nextM[k] = cm;
+                nextK.push(k);
+            } else {
+                egui.gfxDestroyMesh(cm["m0"]);
+                egui.gfxDestroyMesh(cm["m1"]);
+                egui.gfxDestroyMesh(cm["m2"]);
+            }
+        }
+        g_chunkMeshes = nextM;
+        g_chunkMeshKeys = nextK;
+    }
+
+    // Rebuild dirty chunks (burst up to 3 on fresh spawn, then 1/frame for smooth 60fps streaming)
+    let budget = (g_burstMesh > 0) ? g_burstMesh : 1;
+    let rebuilt = 0;
+    for i in 0..keys.length() {
+        let k = keys[i];
+        let ch = g_world["chunks"][k];
+        if (ch["dirty"]) {
+            if (!g_chunkMeshes.has(k)) {
+                g_chunkMeshes[k] = {
+                    "m0": egui.gfxCreateMesh(),
+                    "m1": egui.gfxCreateMesh(),
+                    "m2": egui.gfxCreateMesh(),
+                    "has0": jhooth,
+                    "has1": jhooth,
+                    "has2": jhooth,
+                    "cx": ch["cx"],
+                    "cz": ch["cz"]
+                };
+                g_chunkMeshKeys.push(k);
+            }
+            let bufs = mesher.buildChunkBuffers(g_world, ch["cx"], ch["cz"], skyMult);
+            let cm = g_chunkMeshes[k];
+            cm["has0"] = bufs["ib0"].length() > 0;
+            if (cm["has0"]) { egui.gfxSetMesh(cm["m0"], bufs["vb0"], bufs["ib0"]); }
+            cm["has1"] = bufs["ib1"].length() > 0;
+            if (cm["has1"]) { egui.gfxSetMesh(cm["m1"], bufs["vb1"], bufs["ib1"]); }
+            cm["has2"] = bufs["ib2"].length() > 0;
+            if (cm["has2"]) { egui.gfxSetMesh(cm["m2"], bufs["vb2"], bufs["ib2"]); }
+            ch["dirty"] = jhooth;
+            rebuilt = rebuilt + 1;
+            if (rebuilt >= budget) {
+                g_burstMesh = 0;
+                return;
+            }
+        }
+    }
+    g_burstMesh = 0;
+}
+
+fn spawnWorldSession(worldId, worldName, seed, isCreative, tryLoadExisting) {
+    destroyAllChunkMeshes();
+    g_activeWorldId = worldId;
+    g_activeWorldName = worldName;
+    g_modeCreative = isCreative;
+    g_todSec = 35.0;
+    g_hotbarIdx = 0;
+    g_cursorItem = {"id": 0, "count": 0, "dur": 0};
+    g_craftGrid = survival.createCraftGrid();
+    g_furnace = survival.createFurnace();
+    g_activeChestInv = nalla;
+    g_inv = survival.createInventory(isCreative);
+    g_world = world.createWorld(seed);
+    g_world["renderDist"] = g_cfg["renderDist"];
+    g_drops = [];
+    g_particles = [];
+    g_tnts = [];
+
+    g_player = {
+        "x": 0.5,
+        "y": 24.0,
+        "z": 0.5,
+        "vx": 0.0,
+        "vy": 0.0,
+        "vz": 0.0,
+        "yaw": 0.35,
+        "pitch": -0.25,
+        "onGround": jhooth,
+        "flying": jhooth,
+        "hp": 20,
+        "hunger": 20,
+        "air": 10.0,
+        "hungerTimer": 0.0,
+        "lavaTimer": 0.0
+    };
+
+    let loadedOk = jhooth;
+    if (tryLoadExisting) {
+        let lr = save.loadWorldSlot(worldId, g_world, g_player, g_inv, g_furnace);
+        if (lr["ok"]) {
+            loadedOk = sach;
+            g_modeCreative = lr["creative"];
+            g_todSec = lr["tod"];
+            g_player["flying"] = jhooth;
+        }
+    }
+
+    if (!loadedOk) {
+        let sp = world.findSafeSpawn(g_world);
+        world.ensureInitialArea(g_world, sp[0], sp[1], 1);
+        let sy = world.getSurfaceY(g_world, sp[0], sp[1]);
+        g_player["x"] = sp[0] + 0.5;
+        g_player["z"] = sp[1] + 0.5;
+        g_player["y"] = sy + 1.2;
+    } else {
+        world.ensureInitialArea(g_world, g_player["x"], g_player["z"], 1);
+    }
+
+    g_mobs = survival.spawnInitialMobsNear(g_world, g_player["x"], g_player["z"]);
+    g_lastSkyBucket = -1;
+    g_burstMesh = 3;
+    g_lastStreamCx = 999999;
+    g_lastStreamCz = 999999;
+    g_streamTicks = 48;
+}
+
+fn initEngine() {
+    if (g_initDone) { return; }
+    g_initDone = sach;
+
+    g_cfg = save.loadSettings();
+    if (!g_cfg.has("maxFps")) { g_cfg["maxFps"] = 60; }
+    if (!g_cfg.has("winPreset")) { g_cfg["winPreset"] = 1; }
+    if (!g_cfg.has("musicOn")) { g_cfg["musicOn"] = sach; }
+    g_fovCur = g_cfg["fov"];
+    egui.setTargetFps(g_cfg["maxFps"]);
+    if (!native.device.isMobile() && g_cfg["winPreset"] != 1) {
+        applyWindowPreset(g_cfg["winPreset"]);
+    }
+
+    let blockRgba = textures.buildBlockAtlasBytes();
+    g_blockTex = egui.gfxCreateTexture(256, 256, blockRgba, sach);
+    let crackRgba = textures.buildCrackAtlasBytes();
+    g_crackTex = egui.gfxCreateTexture(256, 256, crackRgba, sach);
+    g_outlineMesh = mesher.createOutlineCubeMesh();
+    g_crackMesh = egui.gfxCreateMesh();
+    mesher.setCrackCubeStage(g_crackMesh, 0);
+    g_handMesh = mesher.createMobPartMesh(0.28, 0.30, 0.85, 28, 222, 174, 132, 255);
+    g_sunMesh = mesher.createColoredQuadMesh(textures.TILE_SUN, 255, 248, 175, 255);
+    g_moonMesh = mesher.createColoredQuadMesh(textures.TILE_MOON, 225, 238, 255, 255);
+    g_cloudQuadMesh = mesher.createColoredQuadMesh(textures.TILE_CLOUD, 250, 252, 255, 220);
+    g_cloudSlabMesh = mesher.createMobPartMesh(1.0, 0.22, 0.72, textures.TILE_CLOUD, 250, 252, 255, 220);
+    g_tntFlashMesh = mesher.createTileCubeMesh(28, 255, 255, 255, 255);
+    g_partDefaultMesh = mesher.createBlockItemMesh(blocks.BLOCK_DIRT);
+    g_mobMeshes = survival.createMobMeshes();
+
+    g_audio = audio.createAudioBank();
+    g_audio["muted"] = g_cfg["muted"];
+    g_ctrl = controls.makeControlState(native.device.isMobile());
+    g_worldList = save.listWorlds();
+
+    // Load panorama world for Title Screen (3x3 chunks visible right away)
+    spawnWorldSession("panorama_preview", "Preview", 421337, sach, jhooth);
+    g_uiScreen = "title";
+}
+
+fn enterPlayScreen() {
+    g_uiScreen = "play";
+    if (!g_ctrl["touchMode"]) {
+        egui.setPointerLock(sach);
+    }
+}
+
+fn closeModalToPlay() {
+    if (g_uiScreen == "inv" || g_uiScreen == "table") {
+        survival.returnGridToInv(g_craftGrid, g_inv);
+    }
+    if (g_cursorItem["id"] > 0 && g_cursorItem["count"] > 0) {
+        survival.giveItemWithDur(g_inv, g_cursorItem["id"], g_cursorItem["count"], survival.getSlotDur(g_cursorItem));
+        g_cursorItem = {"id": 0, "count": 0, "dur": 0};
+    }
+    g_activeChestInv = nalla;
+    enterPlayScreen();
+}
+
+fn switchGameMode() {
+    g_modeCreative = !g_modeCreative;
+    g_player["flying"] = jhooth;
+    if (g_modeCreative) {
+        g_player["hp"] = 20;
+        g_player["hunger"] = 20;
+        let cats = blocks.getCreativeCatalog();
+        for s in 0..9 {
+            g_inv[s] = survival.makeSlot(cats[s], 64, 0);
+        }
+        showToast("Creative Mode (Space x2 to Fly)");
+    } else {
+        showToast("Survival Mode");
+    }
+}
+
+fn tryEatHeld(slot) {
+    let id = slot["id"];
+    let heal = blocks.getFoodPoints(id);
+    if (heal <= 0 || (g_player["hunger"] >= 20 && g_player["hp"] >= 20)) { return jhooth; }
+    if (g_player["hunger"] < 20) {
+        g_player["hunger"] = math.min(20, g_player["hunger"] + heal);
+    } else {
+        g_player["hp"] = math.min(20, g_player["hp"] + 2);
+    }
+    survival.consumeSlotOne(g_inv, g_hotbarIdx);
+    audio.playSfx(g_audio, "eat", 0.78, 1.0);
+    g_swingAnim = 1.0;
+    return sach;
+}
+
+fn slugFromName(name) {
+    let valid = "abcdefghijklmnopqrstuvwxyz0123456789";
+    let up = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let out = "";
+    for i in 0..name.length() {
+        let ch = name[i];
+        let added = jhooth;
+        for j in 0..26 {
+            if (up[j] == ch) { out = out + valid[j]; added = sach; }
+        }
+        if (!added) {
+            for j in 0..valid.length() {
+                if (valid[j] == ch) { out = out + ch; added = sach; }
+            }
+        }
+        if (!added && out.length() > 0 && out[out.length() - 1] != "_") {
+            out = out + "_";
+        }
+    }
+    if (out == "") { out = "world"; }
+    return out + "_" + string(math.floor(g_clockSec * 100.0) & 4095);
+}
+
+fn drawPixelSlotContents(p, id, count, dur, sx, sy, sz) {
+    if (id <= 0 || count <= 0) { return; }
+    icons.drawItemSprite(p, id, sx + 3, sy + 3, sz - 6);
+    let maxD = blocks.getToolMaxDurability(id);
+    if (maxD > 0) {
+        let showDur = (dur > 0) ? dur : maxD;
+        icons.drawDurabilityBar(p, sx, sy, sz, showDur, maxD);
+    }
+    if (count > 1) {
+        let cs = string(count);
+        let tw = cs.length() * 6.5;
+        icons.drawShadowText(p, sx + sz - tw - 3, sy + sz - 14, cs, 11, "#ffffff", 700);
+    }
+}
+
+fn drawInventoryScreens(ui, p, vw, vh) {
+    let mx = egui.mouseX() - 14.0;
+    let my = egui.mouseY() - 12.0;
+    let mLeft = egui.wasMousePressed(0);
+    let mRight = egui.wasMousePressed(2);
+
+    let compact = (vh < 410.0 || vw < 520.0);
+    let slotStep = compact ? 30.0 : 40.0;
+    let slotSz = compact ? 28.0 : 38.0;
+    let panelW = math.min(compact ? 450.0 : 540.0, vw - 16.0);
+    let panelH = math.min(compact ? 304.0 : 390.0, vh - 14.0);
+    let px = (vw - panelW) * 0.5;
+    let py = (vh - panelH) * 0.5;
+    icons.drawGuiPanel(p, px, py, panelW, panelH);
+
+    let titleTxt = "Crafting";
+    if (g_uiScreen == "table") { titleTxt = "Crafting Table"; }
+    else if (g_uiScreen == "furnace") { titleTxt = "Furnace"; }
+    else if (g_uiScreen == "chest") { titleTxt = "Chest"; }
+    else if (g_modeCreative) { titleTxt = "Creative Inventory"; }
+    p.text(px + 14, py + 10, titleTxt, compact ? 13 : 15, "#2b2b2b", 700, sach, 1.0);
+
+    // Close [X] button
+    let clsX = px + panelW - 30;
+    let clsY = py + 6;
+    let clsHov = icons.hitRect(mx, my, clsX, clsY, 22, 22);
+    icons.drawStoneButton(p, clsX, clsY, 22, 22, "X", clsHov, jhooth);
+    if (mLeft && clsHov) {
+        playUiClick();
+        closeModalToPlay();
+        return;
+    }
+
+    let hoverId = 0;
+
+    // Mode-specific upper section
+    if (g_uiScreen == "chest") {
+        let chInv = g_activeChestInv;
+        if (chInv == nalla) {
+            chInv = survival.getOrCreateChest(g_world["chests"], g_activeChestPos[0], g_activeChestPos[1], g_activeChestPos[2]);
+            g_activeChestInv = chInv;
+        }
+        let cX0 = px + (panelW - 9 * slotStep) * 0.5;
+        let cY0 = py + (compact ? 30.0 : 40.0);
+        for r in 0..3 {
+            for c in 0..9 {
+                let ci = r * 9 + c;
+                let sx = cX0 + c * slotStep;
+                let sy = cY0 + r * slotStep;
+                let hov = icons.hitRect(mx, my, sx, sy, slotSz, slotSz);
+                icons.drawSlotBox(p, sx, sy, slotSz, hov, jhooth);
+                let sl = chInv[ci];
+                drawPixelSlotContents(p, sl["id"], sl["count"], survival.getSlotDur(sl), sx, sy, slotSz);
+                if (hov && sl["id"] > 0) { hoverId = sl["id"]; }
+                if ((mLeft || mRight) && hov) {
+                    playUiClick();
+                    survival.clickChestSlot(chInv, g_inv, ci, sach, g_cursorItem, mRight);
+                }
+            }
+        }
+    } else if (g_modeCreative && g_uiScreen == "inv") {
+        // Tabs
+        let tabs = ["All Blocks", "World & Ore", "Tools & Food"];
+        let tabW = compact ? 92.0 : 110.0;
+        for ti in 0..3 {
+            let tx = px + 14 + ti * (tabW + 6.0);
+            let ty = py + (compact ? 28.0 : 38.0);
+            let hov = icons.hitRect(mx, my, tx, ty, tabW, compact ? 22.0 : 26.0);
+            icons.drawStoneButton(p, tx, ty, tabW, compact ? 22.0 : 26.0, tabs[ti], hov || (g_creativeTab == ti), jhooth);
+            if (mLeft && hov) {
+                playUiClick();
+                g_creativeTab = ti;
+            }
+        }
+
+        // Catalog grid (up to 9x3 = 27 slots, plus paged overflow if needed)
+        let allCat = blocks.getCreativeCatalog();
+        let filt = [];
+        for i in 0..allCat.length() {
+            let id = allCat[i];
+            if (g_creativeTab == 0) { filt.push(id); }
+            else if (g_creativeTab == 1 && (id <= 23)) { filt.push(id); }
+            else if (g_creativeTab == 2 && (id >= 24 || id == 14 || id == 15 || id == 16)) { filt.push(id); }
+        }
+        let gX0 = px + 14;
+        let gY0 = py + (compact ? 56.0 : 72.0);
+        for r in 0..3 {
+            for c in 0..9 {
+                let idx = r * 9 + c;
+                let sx = gX0 + c * slotStep;
+                let sy = gY0 + r * slotStep;
+                let hov = icons.hitRect(mx, my, sx, sy, slotSz, slotSz);
+                icons.drawSlotBox(p, sx, sy, slotSz, hov, jhooth);
+                if (idx < filt.length()) {
+                    let bid = filt[idx];
+                    icons.drawItemSprite(p, bid, sx + 3, sy + 3, slotSz - 6);
+                    if (hov) { hoverId = bid; }
+                    if (mLeft && hov) {
+                        g_inv[g_hotbarIdx] = survival.makeSlot(bid, 64, 0);
+                        g_cursorItem = survival.makeSlot(bid, 64, 0);
+                        audio.playSfx(g_audio, "place", 0.35, 1.3);
+                    }
+                }
+            }
+        }
+        // Clear cursor / trash button
+        let trW = compact ? 58.0 : 76.0;
+        let trX = px + panelW - trW - 14.0;
+        let trY = py + (compact ? 84.0 : 116.0);
+        let trHov = icons.hitRect(mx, my, trX, trY, trW, 32);
+        icons.drawStoneButton(p, trX, trY, trW, 32, "Clear", trHov, jhooth);
+        if (mLeft && trHov) {
+            playUiClick();
+            g_cursorItem = {"id": 0, "count": 0, "dur": 0};
+        }
+    } else if (g_uiScreen == "furnace") {
+        let fX = px + panelW * 0.32;
+        let fY = py + (compact ? 32.0 : 44.0);
+
+        // Input Slot
+        let inHov = icons.hitRect(mx, my, fX, fY, slotSz, slotSz);
+        icons.drawSlotBox(p, fX, fY, slotSz, inHov, jhooth);
+        drawPixelSlotContents(p, g_furnace["inId"], g_furnace["inCount"], 0, fX, fY, slotSz);
+        if (inHov && g_furnace["inId"] > 0) { hoverId = g_furnace["inId"]; }
+        if ((mLeft || mRight) && inHov) {
+            playUiClick();
+            let tmp = {"id": g_furnace["inId"], "count": g_furnace["inCount"], "dur": 0};
+            survival.clickSlot(tmp, g_cursorItem, mRight);
+            g_furnace["inId"] = tmp["id"]; g_furnace["inCount"] = tmp["count"];
+        }
+
+        // Animated Flame
+        let burnRatio = (g_furnace["maxBurn"] > 0.0) ? math.clamp(g_furnace["burn"] / g_furnace["maxBurn"], 0.0, 1.0) : 0.0;
+        let flY = fY + slotSz + 4.0;
+        p.rect_filled(fX + 10, flY, 20, 14, 2, "#555555", 1.0);
+        if (burnRatio > 0.01) {
+            let fh = math.floor(14.0 * burnRatio);
+            p.rect_filled(fX + 10, flY + 14 - fh, 20, fh, 1, "#f97316", 1.0);
+        }
+
+        // Fuel Slot
+        let fuY = flY + 18.0;
+        let fuHov = icons.hitRect(mx, my, fX, fuY, slotSz, slotSz);
+        icons.drawSlotBox(p, fX, fuY, slotSz, fuHov, jhooth);
+        drawPixelSlotContents(p, g_furnace["fuelId"], g_furnace["fuelCount"], 0, fX, fuY, slotSz);
+        if (fuHov && g_furnace["fuelId"] > 0) { hoverId = g_furnace["fuelId"]; }
+        if ((mLeft || mRight) && fuHov) {
+            playUiClick();
+            let tmp = {"id": g_furnace["fuelId"], "count": g_furnace["fuelCount"], "dur": 0};
+            survival.clickSlot(tmp, g_cursorItem, mRight);
+            g_furnace["fuelId"] = tmp["id"]; g_furnace["fuelCount"] = tmp["count"];
+        }
+
+        // Progress Arrow
+        p.rect_filled(fX + slotSz + 18, flY, 44, 12, 0, "#757575", 1.0);
+        let cookRatio = math.clamp(g_furnace["cook"] / 10.0, 0.0, 1.0);
+        if (cookRatio > 0.01) {
+            p.rect_filled(fX + slotSz + 18, flY, 44.0 * cookRatio, 12, 0, "#facc15", 1.0);
+        }
+
+        // Output Slot
+        let outX = fX + slotSz + 78;
+        let outY = fY + slotSz * 0.7;
+        let outHov = icons.hitRect(mx, my, outX, outY, slotSz + 4, slotSz + 4);
+        icons.drawSlotBox(p, outX, outY, slotSz + 4, outHov, jhooth);
+        drawPixelSlotContents(p, g_furnace["outId"], g_furnace["outCount"], 0, outX + 2, outY + 2, slotSz);
+        if (outHov && g_furnace["outId"] > 0) { hoverId = g_furnace["outId"]; }
+        if ((mLeft || mRight) && outHov && g_furnace["outId"] > 0 && g_furnace["outCount"] > 0) {
+            survival.giveItem(g_inv, g_furnace["outId"], g_furnace["outCount"]);
+            g_furnace["outId"] = 0; g_furnace["outCount"] = 0;
+            audio.playSfx(g_audio, "craft", 0.65, 1.1);
+        }
+    } else {
+        // Survival Hand Crafting (2x2) or Table (3x3) + Paged Recipe Book Strip
+        let isTable = (g_uiScreen == "table");
+        let recipes = survival.getRecipes();
+        let totalPages = math.max(1, math.floor((recipes.length() + 11) / 12));
+        if (g_recipePage >= totalPages) { g_recipePage = 0; }
+        let recSz = compact ? 28.0 : 34.0;
+        let recStep = compact ? 30.0 : 36.0;
+        let recStart = g_recipePage * 12;
+
+        p.text(px + 14, py + (compact ? 28.0 : 38.0), "Recipes " + string(g_recipePage + 1) + "/" + string(totalPages), 11, "#373737", 700, sach, 1.0);
+        let pvX = px + 84; let pvY = py + (compact ? 26.0 : 36.0);
+        let nxX = px + 104;
+        let hPrev = icons.hitRect(mx, my, pvX, pvY, 18, 16);
+        let hNext = icons.hitRect(mx, my, nxX, pvY, 18, 16);
+        icons.drawStoneButton(p, pvX, pvY, 18, 16, "<", hPrev, jhooth);
+        icons.drawStoneButton(p, nxX, pvY, 18, 16, ">", hNext, jhooth);
+        if (mLeft && hPrev) {
+            playUiClick();
+            g_recipePage = (g_recipePage - 1 + totalPages) % totalPages;
+        } else if (mLeft && hNext) {
+            playUiClick();
+            g_recipePage = (g_recipePage + 1) % totalPages;
+        }
+
+        for ri in 0..12 {
+            let recIdx = recStart + ri;
+            if (recIdx >= recipes.length()) { break; }
+            let rec = recipes[recIdx];
+            let colIdx = ri % 3;
+            let rowIdx = math.floor(ri / 3);
+            let rx = px + 14 + colIdx * recStep;
+            let ry = py + (compact ? 45.0 : 56.0) + rowIdx * recStep;
+            let avail = survival.canCraft(g_inv, rec, isTable);
+            let rHov = icons.hitRect(mx, my, rx, ry, recSz, recSz);
+            icons.drawSlotBox(p, rx, ry, recSz, rHov, jhooth);
+            if (!avail) {
+                p.rect_filled(rx + 2, ry + 2, recSz - 4, recSz - 4, 0, "#373737", 0.55);
+            }
+            icons.drawItemSprite(p, rec["outId"], rx + 3, ry + 3, recSz - 6);
+            if (rHov) { hoverId = rec["outId"]; }
+            if (mLeft && rHov && avail) {
+                survival.doCraft(g_inv, rec, isTable);
+                audio.playSfx(g_audio, "craft", 0.65, 1.05);
+            }
+        }
+
+        // Interactive Crafting Grid
+        let gx0 = px + (compact ? 148.0 : 210.0);
+        let gy0 = py + (compact ? 34.0 : 42.0);
+        let rows = isTable ? 3 : 2;
+        for r in 0..rows {
+            for c in 0..rows {
+                let gi = r * 3 + c;
+                let sx = gx0 + c * slotStep;
+                let sy = gy0 + r * slotStep;
+                let hov = icons.hitRect(mx, my, sx, sy, slotSz, slotSz);
+                icons.drawSlotBox(p, sx, sy, slotSz, hov, jhooth);
+                let gs = g_craftGrid[gi];
+                drawPixelSlotContents(p, gs["id"], gs["count"], survival.getSlotDur(gs), sx, sy, slotSz);
+                if (hov && gs["id"] > 0) { hoverId = gs["id"]; }
+                if ((mLeft || mRight) && hov) {
+                    playUiClick();
+                    survival.clickSlot(gs, g_cursorItem, mRight);
+                }
+            }
+        }
+
+        // Arrow & Crafting Output Slot
+        let arrX = gx0 + rows * slotStep + 10;
+        let arrY = gy0 + (rows * slotStep * 0.5) - 5;
+        p.rect_filled(arrX, arrY, 22, 10, 0, "#6b6b6b", 1.0);
+        p.polygon([[arrX + 22, arrY - 5], [arrX + 32, arrY + 5], [arrX + 22, arrY + 15]], "#6b6b6b", 1.0);
+
+        let matched = survival.matchCraftGrid(g_craftGrid, isTable);
+        let outX = arrX + 42;
+        let outY = gy0 + (rows * slotStep * 0.5) - (slotSz * 0.5);
+        let outHov = icons.hitRect(mx, my, outX, outY, slotSz + 4, slotSz + 4);
+        icons.drawSlotBox(p, outX, outY, slotSz + 4, outHov, jhooth);
+        if (matched != nalla) {
+            drawPixelSlotContents(p, matched["outId"], matched["outCount"], blocks.getToolMaxDurability(matched["outId"]), outX + 2, outY + 2, slotSz);
+            if (outHov) { hoverId = matched["outId"]; }
+            if (mLeft && outHov) {
+                if (g_cursorItem["id"] == 0 || (g_cursorItem["id"] == matched["outId"] && blocks.getToolType(matched["outId"]) == 0 && g_cursorItem["count"] + matched["outCount"] <= 64)) {
+                    survival.consumeCraftGrid(g_craftGrid, isTable, matched);
+                    if (g_cursorItem["id"] == 0) {
+                        g_cursorItem = survival.makeSlot(matched["outId"], matched["outCount"], -1);
+                    } else {
+                        g_cursorItem["count"] = g_cursorItem["count"] + matched["outCount"];
+                    }
+                    audio.playSfx(g_audio, "craft", 0.7, 1.05);
+                }
+            }
+        }
+    }
+
+    // Main Inventory 3x9 (slots 9..35) + Hotbar 1x9 (slots 0..8)
+    let invX0 = px + (panelW - 9 * slotStep) * 0.5;
+    let invY0 = py + panelH - (compact ? 132.0 : 178.0);
+    for r in 0..3 {
+        for c in 0..9 {
+            let si = 9 + r * 9 + c;
+            let sx = invX0 + c * slotStep;
+            let sy = invY0 + r * slotStep;
+            let hov = icons.hitRect(mx, my, sx, sy, slotSz, slotSz);
+            icons.drawSlotBox(p, sx, sy, slotSz, hov, jhooth);
+            let sl = g_inv[si];
+            drawPixelSlotContents(p, sl["id"], sl["count"], survival.getSlotDur(sl), sx, sy, slotSz);
+            if (hov && sl["id"] > 0) { hoverId = sl["id"]; }
+            if ((mLeft || mRight) && hov) {
+                playUiClick();
+                survival.clickSlot(sl, g_cursorItem, mRight);
+            }
+        }
+    }
+    let hbY0 = invY0 + 3 * slotStep + (compact ? 6.0 : 8.0);
+    for c in 0..9 {
+        let sx = invX0 + c * slotStep;
+        let hov = icons.hitRect(mx, my, sx, hbY0, slotSz, slotSz);
+        icons.drawSlotBox(p, sx, hbY0, slotSz, hov, c == g_hotbarIdx);
+        let sl = g_inv[c];
+        drawPixelSlotContents(p, sl["id"], sl["count"], survival.getSlotDur(sl), sx, hbY0, slotSz);
+        if (hov && sl["id"] > 0) { hoverId = sl["id"]; }
+        if ((mLeft || mRight) && hov) {
+            playUiClick();
+            survival.clickSlot(sl, g_cursorItem, mRight);
+        }
+    }
+
+    // Cursor stack & hover item name tooltip
+    if (g_cursorItem["id"] > 0 && g_cursorItem["count"] > 0) {
+        drawPixelSlotContents(p, g_cursorItem["id"], g_cursorItem["count"], survival.getSlotDur(g_cursorItem), mx - 16, my - 16, slotSz - 2);
+    } else if (hoverId > 0) {
+        let nm = blocks.getName(hoverId);
+        let tw = nm.length() * 7.2 + 16;
+        p.rect_filled(mx + 12, my - 26, tw, 24, 3, "#100010", 0.92);
+        p.rect_stroke(mx + 12, my - 26, tw, 24, 3, 1.5, "#5000ff", 0.85);
+        p.text(mx + 20, my - 20, nm, 12, "#ffffff", 600, sach, 1.0);
+    }
+}
+
+fn drawDeathScreen(p, vw, vh) {
+    let mx = egui.mouseX() - 14.0;
+    let my = egui.mouseY() - 12.0;
+    let mClick = egui.wasMousePressed(0);
+    let cx = vw * 0.5;
+    let compact = (vh < 380.0);
+
+    p.rect_filled(0, 0, vw, vh, 0, "#5c0808", 0.72);
+    icons.drawCenteredText(p, cx, vh * 0.24, "You Died!", compact ? 28 : 36, "#ffffff", 800);
+    icons.drawCenteredText(p, cx, vh * 0.24 + (compact ? 38 : 48), "World: " + g_activeWorldName, 14, "#fecaca", 600);
+
+    let bw = math.min(260.0, vw - 48.0);
+    let bh = compact ? 34.0 : 42.0;
+    let bx = cx - bw * 0.5;
+    let by = vh * 0.52;
+
+    let hResp = icons.hitRect(mx, my, bx, by, bw, bh);
+    let hTitl = icons.hitRect(mx, my, bx, by + bh + 12.0, bw, bh);
+    icons.drawStoneButton(p, bx, by, bw, bh, "Respawn", hResp, jhooth);
+    icons.drawStoneButton(p, bx, by + bh + 12.0, bw, bh, "Title Screen", hTitl, jhooth);
+
+    if (mClick) {
+        if (hResp) {
+            playUiClick();
+            g_player["hp"] = 20;
+            g_player["hunger"] = 20;
+            g_player["air"] = 10.0;
+            g_player["vx"] = 0.0;
+            g_player["vy"] = 0.0;
+            g_player["vz"] = 0.0;
+            let sp = world.findSafeSpawn(g_world);
+            world.ensureInitialArea(g_world, sp[0], sp[1], 1);
+            g_player["x"] = sp[0] + 0.5;
+            g_player["z"] = sp[1] + 0.5;
+            g_player["y"] = world.getSurfaceY(g_world, sp[0], sp[1]) + 1.2;
+            showToast("Respawned");
+            enterPlayScreen();
+        } else if (hTitl) {
+            playUiClick();
+            g_player["hp"] = 20;
+            g_player["hunger"] = 20;
+            save.saveWorldSlotV3(g_activeWorldId, g_activeWorldName, g_world, g_player, g_inv, g_furnace, g_world["chests"], g_modeCreative, g_todSec);
+            g_worldList = save.listWorlds();
+            spawnWorldSession("panorama_preview", "Preview", 421337, sach, jhooth);
+            g_uiScreen = "title";
+        }
+    }
+}
+
+fn drawTitleAndMenuScreens(ui, p, vw, vh) {
+    if (g_uiScreen == "dead") {
+        drawDeathScreen(p, vw, vh);
+        return;
+    }
+
+    let mx = egui.mouseX() - 14.0;
+    let my = egui.mouseY() - 12.0;
+    let mClick = egui.wasMousePressed(0);
+    let cx = vw * 0.5;
+    let compact = (vh < 400.0);
+
+    if (g_uiScreen == "title") {
+        // Minecraft-style blocky grass+dirt Title Emblem over pure 3D panorama
+        let logoW = math.min(440.0, vw - 36.0);
+        let logoH = compact ? 64.0 : 78.0;
+        let logoX = cx - logoW * 0.5;
+        let logoY = compact ? math.max(14.0, vh * 0.07) : (vh * 0.14);
+        p.rect_filled(logoX - 4, logoY - 4, logoW + 8, logoH + 8, 2, "#111111", 0.9);
+        p.rect_filled(logoX, logoY, logoW, compact ? 18 : 24, 0, "#5fb342", 1.0);
+        p.rect_filled(logoX, logoY + (compact ? 18 : 24), logoW, logoH - (compact ? 18 : 24), 0, "#7c5537", 1.0);
+        p.rect_filled(logoX, logoY, logoW, 4, 0, "#86e065", 0.9);
+        p.rect_filled(logoX, logoY + logoH - 4, logoW, 4, 0, "#4a3220", 1.0);
+        icons.drawCenteredText(p, cx, logoY + (compact ? 14 : 18), "M E M E C R A F T", (vw < 500 || compact) ? 24 : 34, "#f8fafc", 800);
+
+        let pulse = 1.0 + math.sin(g_clockSec * 5.0) * 0.08;
+        let spSize = math.floor((compact ? 11.0 : 13.0) * pulse);
+        icons.drawCenteredText(p, cx + (compact ? 45 : 65), logoY + logoH + 4, "Infinite Worlds!", spSize, "#facc15", 700);
+
+        let bw = math.min(280.0, vw - 48.0);
+        let bh = compact ? 32.0 : 42.0;
+        let bStep = compact ? 40.0 : 54.0;
+        let bx = cx - bw * 0.5;
+        let by = math.max(logoY + logoH + 26.0, vh * 0.44);
+
+        let hSingle = icons.hitRect(mx, my, bx, by, bw, bh);
+        icons.drawStoneButton(p, bx, by, bw, bh, "Singleplayer", hSingle, jhooth);
+
+        let hQuick = icons.hitRect(mx, my, bx, by + bStep, bw, bh);
+        icons.drawStoneButton(p, bx, by + bStep, bw, bh, "Quick Play", hQuick, jhooth);
+
+        let hOpt = icons.hitRect(mx, my, bx, by + bStep * 2, bw, bh);
+        icons.drawStoneButton(p, bx, by + bStep * 2, bw, bh, "Options...", hOpt, jhooth);
+
+        icons.drawShadowText(p, 12, vh - 22, "MEMEcraft 1.0", 12, "#e2e8f0", 600);
+
+        if (mClick && hSingle) {
+            playUiClick();
+            g_worldList = save.listWorlds();
+            g_selWorldIdx = 0;
+            g_uiScreen = "worlds";
+        } else if (mClick && hQuick) {
+            playUiClick();
+            g_worldList = save.listWorlds();
+            if (g_worldList.length() > 0) {
+                let wmeta = g_worldList[0];
+                spawnWorldSession(wmeta["id"], wmeta["name"], wmeta["seed"], wmeta["creative"], sach);
+            } else {
+                spawnWorldSession("default", "Starter World", 421337, jhooth, jhooth);
+            }
+            enterPlayScreen();
+        } else if (mClick && hOpt) {
+            playUiClick();
+            g_settingsReturn = "title";
+            g_uiScreen = "settings";
+        }
+        return;
+    }
+
+    if (g_uiScreen == "worlds") {
+        let boxW = math.min(480.0, vw - 28.0);
+        let frameX = cx - (boxW + 24) * 0.5;
+        let frameW = boxW + 24;
+        p.rect_filled(frameX - 4, 10, frameW + 8, vh - 20, 2, "#0b0907", 0.90);
+        p.rect_stroke(frameX - 4, 10, frameW + 8, vh - 20, 2, 2.0, "#7c7c7c", 0.95);
+        icons.drawCenteredText(p, cx, 18, "Select World", compact ? 18 : 22, "#ffffff", 700);
+        let boxX = cx - boxW * 0.5;
+        let boxY = compact ? 48.0 : 62.0;
+        let btnH = compact ? 32.0 : 38.0;
+        let btnGap = compact ? 38.0 : 46.0;
+        let boxH = math.max(96.0, vh - boxY - btnGap * 2 - 26.0);
+        p.rect_filled(boxX, boxY, boxW, boxH, 0, "#0b0907", 0.92);
+        p.rect_stroke(boxX, boxY, boxW, boxH, 0, 2.0, "#5c5c5c", 1.0);
+
+        if (g_worldList.length() == 0) {
+            icons.drawCenteredText(p, cx, boxY + boxH * 0.45, "No saved worlds yet. Create one below!", 13, "#cbd5e1", 500);
+        } else {
+            let rowH = compact ? 44.0 : 56.0;
+            let maxShow = math.max(1, math.floor((boxH - 12) / rowH));
+            for i in 0..math.min(maxShow, g_worldList.length()) {
+                let wm = g_worldList[i];
+                let ry = boxY + 8 + i * rowH;
+                let sel = (i == g_selWorldIdx);
+                let hov = icons.hitRect(mx, my, boxX + 8, ry, boxW - 16, rowH - 6);
+                p.rect_filled(boxX + 8, ry, boxW - 16, rowH - 6, 0, sel ? "#2d2a27" : (hov ? "#1f1d1b" : "#151311"), 1.0);
+                if (sel) {
+                    p.rect_stroke(boxX + 8, ry, boxW - 16, rowH - 6, 0, 2.0, "#e5e7eb", 1.0);
+                }
+                icons.drawShadowText(p, boxX + 18, ry + 6, wm["name"], compact ? 13 : 15, "#ffffff", 700);
+                let sub = (wm["creative"] ? "Creative Mode" : "Survival Mode") + "  |  Seed: " + string(wm["seed"]);
+                p.text(boxX + 18, ry + (compact ? 22 : 28), sub, 11, "#9ca3af", 500, sach, 1.0);
+                if (mClick && hov) {
+                    playUiClick();
+                    g_selWorldIdx = i;
+                }
+            }
+        }
+
+        let halfW = (boxW - 12) * 0.5;
+        let yBtn1 = boxY + boxH + 10;
+        let yBtn2 = yBtn1 + btnGap;
+        let hasSel = (g_worldList.length() > 0 && g_selWorldIdx < g_worldList.length());
+
+        let hPlay = icons.hitRect(mx, my, boxX, yBtn1, halfW, btnH);
+        let hNew  = icons.hitRect(mx, my, boxX + halfW + 12, yBtn1, halfW, btnH);
+        let hDel  = icons.hitRect(mx, my, boxX, yBtn2, halfW, btnH);
+        let hBack = icons.hitRect(mx, my, boxX + halfW + 12, yBtn2, halfW, btnH);
+
+        icons.drawStoneButton(p, boxX, yBtn1, halfW, btnH, "Play Selected World", hPlay, !hasSel);
+        icons.drawStoneButton(p, boxX + halfW + 12, yBtn1, halfW, btnH, "Create New World", hNew, jhooth);
+        icons.drawStoneButton(p, boxX, yBtn2, halfW, btnH, "Delete World", hDel, !hasSel);
+        icons.drawStoneButton(p, boxX + halfW + 12, yBtn2, halfW, btnH, "Cancel", hBack, jhooth);
+
+        if (mClick) {
+            if (hPlay && hasSel) {
+                playUiClick();
+                let wm = g_worldList[g_selWorldIdx];
+                spawnWorldSession(wm["id"], wm["name"], wm["seed"], wm["creative"], sach);
+                enterPlayScreen();
+            } else if (hNew) {
+                playUiClick();
+                g_newWorldName = "World " + string(g_worldList.length() + 1);
+                g_newWorldSeed = string(math.floor(g_clockSec * 1000.0) ^ 421337);
+                g_newWorldCreative = jhooth;
+                g_uiScreen = "create_world";
+            } else if (hDel && hasSel) {
+                playUiClick();
+                save.deleteWorld(g_worldList[g_selWorldIdx]["id"]);
+                g_worldList = save.listWorlds();
+                if (g_selWorldIdx >= g_worldList.length() && g_selWorldIdx > 0) {
+                    g_selWorldIdx = g_selWorldIdx - 1;
+                }
+            } else if (hBack) {
+                playUiClick();
+                g_uiScreen = "title";
+            }
+        }
+        return;
+    }
+
+    if (g_uiScreen == "create_world") {
+        let cardW = math.min(420.0, vw - 28.0);
+        let cardH = compact ? 286.0 : 352.0;
+        let cardX = cx - cardW * 0.5;
+        let cardY = math.max(14.0, (vh - cardH) * 0.5);
+        p.rect_filled(cardX - 14, cardY - 10, cardW + 28, cardH, 2, "#0b0907", 0.92);
+        p.rect_stroke(cardX - 14, cardY - 10, cardW + 28, cardH, 2, 2.0, "#7c7c7c", 0.95);
+        icons.drawCenteredText(p, cx, cardY, "Create New World", compact ? 18 : 22, "#ffffff", 700);
+
+        let fldW = cardW - 16.0;
+        let fldX = cx - fldW * 0.5;
+        icons.drawShadowText(p, fldX, cardY + (compact ? 30 : 42), "World Name", 12, "#cbd5e1", 600);
+        ui.add_space(cardY + (compact ? 42 : 58));
+        ui.horizontal((row) => {
+            row.add_space(math.max(0.0, fldX - 8.0));
+            let rN = row.text_edit("new_w_name", g_newWorldName, "New World", jhooth, fldW);
+            if (rN.changed) { g_newWorldName = rN.str_val; }
+        });
+
+        icons.drawShadowText(p, fldX, cardY + (compact ? 88 : 114), "Seed for the World Generator", 12, "#cbd5e1", 600);
+        ui.add_space(compact ? 22 : 34);
+        ui.horizontal((row) => {
+            row.add_space(math.max(0.0, fldX - 8.0));
+            let rS = row.text_edit("new_w_seed", g_newWorldSeed, "Blank = Random", jhooth, fldW - 104.0);
+            if (rS.changed) { g_newWorldSeed = rS.str_val; }
+        });
+
+        let randX = fldX + fldW - 92.0;
+        let randY = cardY + (compact ? 104.0 : 135.0);
+        let hRand = icons.hitRect(mx, my, randX, randY, 92.0, 30.0);
+        icons.drawStoneButton(p, randX, randY, 92.0, 30.0, "Random", hRand, jhooth);
+
+        let modeY = cardY + (compact ? 154.0 : 188.0);
+        let btnH = compact ? 32.0 : 38.0;
+        let hMode = icons.hitRect(mx, my, fldX, modeY, fldW, btnH);
+        let modeLbl = g_newWorldCreative ? "Game Mode: Creative" : "Game Mode: Survival";
+        icons.drawStoneButton(p, fldX, modeY, fldW, btnH, modeLbl, hMode, jhooth);
+
+        let halfW = (fldW - 12) * 0.5;
+        let actY = modeY + (compact ? 44 : 54);
+        let hGo  = icons.hitRect(mx, my, fldX, actY, halfW, btnH);
+        let hCan = icons.hitRect(mx, my, fldX + halfW + 12, actY, halfW, btnH);
+        icons.drawStoneButton(p, fldX, actY, halfW, btnH, "Create New World", hGo, jhooth);
+        icons.drawStoneButton(p, fldX + halfW + 12, actY, halfW, btnH, "Cancel", hCan, jhooth);
+
+        if (mClick) {
+            if (hRand) {
+                playUiClick();
+                g_newWorldSeed = string(((math.floor(g_clockSec * 997.0) + 13579) * 2654435) & 2147483647);
+            } else if (hMode) {
+                playUiClick();
+                g_newWorldCreative = !g_newWorldCreative;
+            } else if (hGo) {
+                playUiClick();
+                let sVal = (g_newWorldSeed == "") ? (math.floor(g_clockSec * 1000.0) + 421337) : noise.seedFromText(g_newWorldSeed);
+                let wid = slugFromName(g_newWorldName);
+                spawnWorldSession(wid, g_newWorldName, sVal, g_newWorldCreative, jhooth);
+                save.saveWorldSlotV3(wid, g_newWorldName, g_world, g_player, g_inv, g_furnace, g_world["chests"], g_modeCreative, g_todSec);
+                g_worldList = save.listWorlds();
+                enterPlayScreen();
+            } else if (hCan) {
+                playUiClick();
+                g_uiScreen = "worlds";
+            }
+        }
+        return;
+    }
+
+    if (g_uiScreen == "settings") {
+        let colW = math.min(220.0, (vw - 44.0) * 0.5);
+        let frameW = colW * 2 + 36;
+        let btnH = compact ? 30.0 : 38.0;
+        let rowStep = compact ? 35.0 : 46.0;
+        let rY = compact ? 48.0 : 66.0;
+        let frameH = math.min(rY + rowStep * 5 + btnH + 22.0, vh - 12.0);
+        let frameY = math.max(6.0, (vh - frameH) * 0.5);
+        rY = frameY + (compact ? 38.0 : 54.0);
+
+        p.rect_filled(cx - frameW * 0.5, frameY, frameW, frameH, 2, "#0b0907", 0.92);
+        p.rect_stroke(cx - frameW * 0.5, frameY, frameW, frameH, 2, 2.0, "#7c7c7c", 0.95);
+        icons.drawCenteredText(p, cx, frameY + 10, "Options", compact ? 18 : 22, "#ffffff", 700);
+        let leftX = cx - colW - 6;
+        let rightX = cx + 6;
+
+        let hRD   = icons.hitRect(mx, my, leftX,  rY,               colW, btnH);
+        let hFps  = icons.hitRect(mx, my, rightX, rY,               colW, btnH);
+        let hFov  = icons.hitRect(mx, my, leftX,  rY + rowStep,     colW, btnH);
+        let hSns  = icons.hitRect(mx, my, rightX, rY + rowStep,     colW, btnH);
+        let hSnd  = icons.hitRect(mx, my, leftX,  rY + rowStep * 2, colW, btnH);
+        let hMus  = icons.hitRect(mx, my, rightX, rY + rowStep * 2, colW, btnH);
+        let hWin  = icons.hitRect(mx, my, leftX,  rY + rowStep * 3, colW, btnH);
+        let hFs   = icons.hitRect(mx, my, rightX, rY + rowStep * 3, colW, btnH);
+        let hTch  = icons.hitRect(mx, my, leftX,  rY + rowStep * 4, colW, btnH);
+        let hF3   = icons.hitRect(mx, my, rightX, rY + rowStep * 4, colW, btnH);
+        let doneW = math.min(240.0, frameW - 32.0);
+        let doneY = rY + rowStep * 5 + 4;
+        let hDone = icons.hitRect(mx, my, cx - doneW * 0.5, doneY, doneW, btnH);
+
+        let fpsTxt = (g_cfg["maxFps"] == 0) ? "Max FPS: VSync" : ("Max FPS: " + string(g_cfg["maxFps"]));
+        icons.drawStoneButton(p, leftX,  rY,               colW, btnH, "Render Dist: " + string(g_cfg["renderDist"]) + " Chunks", hRD, jhooth);
+        icons.drawStoneButton(p, rightX, rY,               colW, btnH, fpsTxt, hFps, jhooth);
+        icons.drawStoneButton(p, leftX,  rY + rowStep,     colW, btnH, "FOV: " + string(math.floor(g_cfg["fov"])) + " deg", hFov, jhooth);
+        icons.drawStoneButton(p, rightX, rY + rowStep,     colW, btnH, "Sensitivity: " + string(math.floor(g_cfg["sens"] * 100.0)) + "%", hSns, jhooth);
+        icons.drawStoneButton(p, leftX,  rY + rowStep * 2, colW, btnH, "Audio SFX: " + (g_cfg["muted"] ? "OFF" : "ON"), hSnd, jhooth);
+        icons.drawStoneButton(p, rightX, rY + rowStep * 2, colW, btnH, "Music: " + (g_cfg["musicOn"] ? "ON" : "OFF"), hMus, jhooth);
+        icons.drawStoneButton(p, leftX,  rY + rowStep * 3, colW, btnH, "Window: " + windowPresetLabel(g_cfg["winPreset"]), hWin, jhooth);
+        icons.drawStoneButton(p, rightX, rY + rowStep * 3, colW, btnH, "Fullscreen (F11): " + (g_isFullscreen ? "ON" : "OFF"), hFs, jhooth);
+        icons.drawStoneButton(p, leftX,  rY + rowStep * 4, colW, btnH, "Controls: " + g_cfg["touchPref"], hTch, jhooth);
+        icons.drawStoneButton(p, rightX, rY + rowStep * 4, colW, btnH, "Debug F3: " + (g_cfg["showF3"] ? "ON" : "OFF"), hF3, jhooth);
+        icons.drawStoneButton(p, cx - doneW * 0.5, doneY, doneW, btnH, "Done", hDone, jhooth);
+
+        if (mClick) {
+            if (hRD) {
+                playUiClick();
+                g_cfg["renderDist"] = (g_cfg["renderDist"] >= 10) ? 2 : (g_cfg["renderDist"] + 1);
+                if (g_world != nalla) { g_world["renderDist"] = g_cfg["renderDist"]; }
+            } else if (hFps) {
+                playUiClick();
+                let curF = g_cfg["maxFps"];
+                g_cfg["maxFps"] = (curF == 30) ? 60 : ((curF == 60) ? 120 : ((curF == 120) ? 0 : 30));
+                egui.setTargetFps(g_cfg["maxFps"]);
+            } else if (hFov) {
+                playUiClick();
+                g_cfg["fov"] = (g_cfg["fov"] >= 110.0) ? 60.0 : (g_cfg["fov"] + 10.0);
+                g_fovCur = g_cfg["fov"];
+            } else if (hSns) {
+                playUiClick();
+                let sNext = g_cfg["sens"] + 0.25;
+                g_cfg["sens"] = (sNext > 2.05) ? 0.5 : sNext;
+            } else if (hSnd) {
+                g_cfg["muted"] = !g_cfg["muted"];
+                g_audio["muted"] = g_cfg["muted"];
+                playUiClick();
+            } else if (hMus) {
+                playUiClick();
+                g_cfg["musicOn"] = !g_cfg["musicOn"];
+            } else if (hWin) {
+                playUiClick();
+                g_cfg["winPreset"] = (g_cfg["winPreset"] + 1) % 4;
+                if (g_isFullscreen) {
+                    g_isFullscreen = jhooth;
+                    native.window.setFullscreen(jhooth);
+                }
+                applyWindowPreset(g_cfg["winPreset"]);
+            } else if (hFs) {
+                playUiClick();
+                g_isFullscreen = !g_isFullscreen;
+                native.window.setFullscreen(g_isFullscreen);
+            } else if (hTch) {
+                playUiClick();
+                let curT = g_cfg["touchPref"];
+                g_cfg["touchPref"] = (curT == "auto") ? "touch" : ((curT == "touch") ? "desktop" : "auto");
+            } else if (hF3) {
+                playUiClick();
+                g_cfg["showF3"] = !g_cfg["showF3"];
+            } else if (hDone) {
+                playUiClick();
+                save.saveSettings(g_cfg);
+                g_uiScreen = g_settingsReturn;
+            }
+        }
+        return;
+    }
+
+    if (g_uiScreen == "pause") {
+        let bw = math.min(260.0, vw - 48.0);
+        let btnH = compact ? 32.0 : 40.0;
+        let btnStep = compact ? 38.0 : 50.0;
+        let cardH = btnStep * 5 + (compact ? 56.0 : 66.0);
+        let bx = cx - bw * 0.5;
+        let by = math.max(52.0, (vh - cardH) * 0.5 + 42.0);
+        p.rect_filled(bx - 18, by - 48, bw + 36, cardH, 2, "#0b0907", 0.90);
+        p.rect_stroke(bx - 18, by - 48, bw + 36, cardH, 2, 2.0, "#7c7c7c", 0.95);
+        icons.drawCenteredText(p, cx, by - 36, "Game Menu", compact ? 18 : 22, "#ffffff", 700);
+
+        let hRes = icons.hitRect(mx, my, bx, by,               bw, btnH);
+        let hOpt = icons.hitRect(mx, my, bx, by + btnStep,     bw, btnH);
+        let hSav = icons.hitRect(mx, my, bx, by + btnStep * 2, bw, btnH);
+        let hMod = icons.hitRect(mx, my, bx, by + btnStep * 3, bw, btnH);
+        let hQt  = icons.hitRect(mx, my, bx, by + btnStep * 4, bw, btnH);
+
+        icons.drawStoneButton(p, bx, by,               bw, btnH, "Back to Game", hRes, jhooth);
+        icons.drawStoneButton(p, bx, by + btnStep,     bw, btnH, "Options...", hOpt, jhooth);
+        icons.drawStoneButton(p, bx, by + btnStep * 2, bw, btnH, "Save World", hSav, jhooth);
+        icons.drawStoneButton(p, bx, by + btnStep * 3, bw, btnH, g_modeCreative ? "Switch to Survival" : "Switch to Creative", hMod, jhooth);
+        icons.drawStoneButton(p, bx, by + btnStep * 4, bw, btnH, "Save and Quit to Title", hQt, jhooth);
+
+        if (mClick) {
+            if (hRes) {
+                playUiClick();
+                enterPlayScreen();
+            } else if (hOpt) {
+                playUiClick();
+                g_settingsReturn = "pause";
+                g_uiScreen = "settings";
+            } else if (hSav) {
+                playUiClick();
+                save.saveWorldSlotV3(g_activeWorldId, g_activeWorldName, g_world, g_player, g_inv, g_furnace, g_world["chests"], g_modeCreative, g_todSec);
+                g_worldList = save.listWorlds();
+                showToast("World Saved");
+                enterPlayScreen();
+            } else if (hMod) {
+                playUiClick();
+                switchGameMode();
+                enterPlayScreen();
+            } else if (hQt) {
+                playUiClick();
+                save.saveWorldSlotV3(g_activeWorldId, g_activeWorldName, g_world, g_player, g_inv, g_furnace, g_world["chests"], g_modeCreative, g_todSec);
+                g_worldList = save.listWorlds();
+                spawnWorldSession("panorama_preview", "Preview", 421337, sach, jhooth);
+                g_uiScreen = "title";
+            }
+        }
+    }
+}
+
+fn drawPlayHud(p, vw, vh, target) {
+    // Crisp Minecraft center crosshair
+    let cx = vw * 0.5;
+    let cy = vh * 0.5;
+    p.line(cx - 8, cy, cx + 8, cy, 2.0, "#f8fafc", 0.9);
+    p.line(cx, cy - 8, cx, cy + 8, 2.0, "#f8fafc", 0.9);
+
+    // Hotbar 1..9 bottom center (clean Minecraft bevel + visual sprites + tool durability)
+    let slotStep = (vw < 450.0) ? 36.0 : 42.0;
+    let slotSz = slotStep - 4.0;
+    let barW = 9 * slotStep + 8;
+    let barX = (vw - barW) * 0.5;
+    let barY = vh - (slotSz + 16);
+    p.rect_filled(barX - 2, barY - 2, barW + 4, slotSz + 12, 0, "#111111", 0.82);
+    p.rect_filled(barX, barY, barW, slotSz + 8, 0, "#2b2f38", 0.72);
+    for s in 0..9 {
+        let sx = barX + 4 + s * slotStep;
+        let sy = barY + 4;
+        let sel = (s == g_hotbarIdx);
+        icons.drawSlotBox(p, sx, sy, slotSz, jhooth, sel);
+        let slot = g_inv[s];
+        if (slot["id"] > 0 && slot["count"] > 0) {
+            let dur = g_modeCreative ? 0 : survival.getSlotDur(slot);
+            drawPixelSlotContents(p, slot["id"], g_modeCreative ? 1 : slot["count"], dur, sx, sy, slotSz);
+        }
+    }
+
+    // Survival Vitals right above hotbar (10 Hearts left, 10 Drumsticks right)
+    if (!g_modeCreative) {
+        let hp = g_player["hp"];
+        let fd = g_player["hunger"];
+        let vyHearts = barY - 20;
+        let hStep = (vw < 450.0) ? 13.0 : 15.0;
+        for h in 0..10 {
+            let hx = barX + h * hStep;
+            let state = (hp >= (h + 1) * 2) ? 2 : ((hp == h * 2 + 1) ? 1 : 0);
+            icons.drawHeart(p, hx, vyHearts, 13.5, state);
+        }
+        for f in 0..10 {
+            let fx = barX + barW - (f + 1) * hStep;
+            let state = (fd >= (f + 1) * 2) ? 2 : ((fd == f * 2 + 1) ? 1 : 0);
+            icons.drawFood(p, fx, vyHearts, 13.5, state);
+        }
+        if (g_player["air"] < 9.9) {
+            let bubbles = math.floor(g_player["air"]);
+            for b in 0..bubbles {
+                let bx = barX + barW - (b + 1) * hStep;
+                icons.drawBubble(p, bx, vyHearts - 16, 12.0);
+            }
+        }
+    }
+
+    // Brief held item name above vitals only on hotbar change
+    if (g_slotNameTimer > 0.0) {
+        let curId = g_inv[g_hotbarIdx]["id"];
+        if (curId > 0) {
+            icons.drawCenteredText(p, cx, barY - (g_modeCreative ? 24 : 42), blocks.getName(curId), 13, "#f8fafc", 600);
+        }
+    }
+
+    if (g_toastTimer > 0.0 && g_toastMsg != "") {
+        icons.drawCenteredText(p, cx, 46, g_toastMsg, 13, "#facc15", 700);
+    }
+
+    // Graphic Touch Controls Overlay (NO BRK/PLC/JMP/INV text clutter)
+    if (g_ctrl["touchMode"]) {
+        let jx = 88.0; let jy = vh - 116.0;
+        p.circle_filled(jx, jy, 56, "#0f172a", 0.42);
+        p.circle_stroke(jx, jy, 56, 2.0, "#cbd5e1", 0.68);
+        p.circle_filled(jx + g_ctrl["joyVecX"] * 34, jy + g_ctrl["joyVecY"] * 34, 22, "#f8fafc", 0.62);
+
+        let mineX = vw - 156.0; let mineY = vh - 124.0;
+        let plcX  = vw - 82.0;  let plcY  = vh - 168.0;
+        let jmpX  = vw - 82.0;  let jmpY  = vh - 96.0;
+        let snkX  = vw - 156.0; let snkY  = vh - 58.0;
+        let invX  = barX + barW + 8.0; let invY = barY + 2.0;
+        let pauX  = vw * 0.5 - 20.0;   let pauY = 10.0;
+
+        p.rect_filled(mineX, mineY, 60, 56, 10, "#1e293b", 0.56);
+        p.rect_stroke(mineX, mineY, 60, 56, 10, 1.5, "#cbd5e1", 0.55);
+        icons.drawTouchIconPickaxe(p, mineX + 10, mineY + 8, 40);
+
+        p.rect_filled(plcX, plcY, 60, 56, 10, "#1e293b", 0.56);
+        p.rect_stroke(plcX, plcY, 60, 56, 10, 1.5, "#cbd5e1", 0.55);
+        icons.drawTouchIconBlock(p, plcX + 10, plcY + 8, 40);
+
+        p.rect_filled(jmpX, jmpY, 60, 56, 10, "#1e293b", 0.56);
+        p.rect_stroke(jmpX, jmpY, 60, 56, 10, 1.5, "#cbd5e1", 0.55);
+        icons.drawTouchIconArrow(p, jmpX + 12, jmpY + 10, 36, jhooth);
+
+        p.rect_filled(snkX, snkY, 60, 44, 10, "#1e293b", 0.48);
+        p.rect_stroke(snkX, snkY, 60, 44, 10, 1.5, "#cbd5e1", 0.45);
+        icons.drawTouchIconArrow(p, snkX + 16, snkY + 6, 30, sach);
+
+        p.rect_filled(invX, invY, 42, 42, 4, "#1e293b", 0.65);
+        p.rect_stroke(invX, invY, 42, 42, 4, 1.5, "#cbd5e1", 0.72);
+        icons.drawTouchIconDots(p, invX, invY, 42);
+
+        p.rect_filled(pauX, pauY, 40, 28, 6, "#1e293b", 0.58);
+        p.rect_stroke(pauX, pauY, 40, 28, 6, 1.5, "#cbd5e1", 0.65);
+        icons.drawTouchIconPause(p, pauX, pauY, 40);
+    }
+
+    // F3 Telemetry Overlay (hidden unless user presses F3 or enables in Options)
+    if (g_cfg["showF3"]) {
+        p.rect_filled(12, 12, 290, 124, 6, "#020617", 0.72);
+        p.text(20, 20, "MEMEcraft | FPS: " + string(math.floor(g_fpsSmooth)), 12, "#38bdf8", 700, sach, 1.0);
+        p.text(20, 40, "XYZ: " + string(math.floor(g_player["x"] * 10) / 10.0) + " / " + string(math.floor(g_player["y"] * 10) / 10.0) + " / " + string(math.floor(g_player["z"] * 10) / 10.0), 12, "#e2e8f0", 500, sach, 1.0);
+        p.text(20, 60, "Chunk: " + string(world.floorDiv16(math.floor(g_player["x"]))) + ", " + string(world.floorDiv16(math.floor(g_player["z"]))) + " (" + string(g_world["chunkKeys"].length()) + " loaded)", 12, "#cbd5e1", 500, sach, 1.0);
+        p.text(20, 80, "Seed: " + string(g_world["seed"]), 12, "#fde047", 500, sach, 1.0);
+        let tgtStr = target["hit"] ? (blocks.getName(target["blockId"]) + " @ " + string(target["bx"]) + "," + string(target["by"]) + "," + string(target["bz"])) : "None";
+        p.text(20, 100, "Target: " + tgtStr, 12, "#a7f3d0", 500, sach, 1.0);
+    }
+}
+
+fn drawSkyAndClouds(eyeX, eyeY, eyeZ, sky) {
+    let ang = (g_todSec / 240.0) * 6.283185;
+    let sunX = eyeX + math.cos(ang) * 115.0;
+    let sunY = eyeY + math.sin(ang) * 115.0;
+    let sunZ = eyeZ - 28.0;
+    let sunRot = math.atan2(eyeX - sunX, eyeZ - sunZ);
+    egui.gfxDrawMesh(g_sunMesh, g_blockTex, sunX, sunY, sunZ, sunRot, 16.0, 2);
+
+    let moonX = eyeX - math.cos(ang) * 115.0;
+    let moonY = eyeY - math.sin(ang) * 115.0;
+    let moonZ = eyeZ - 28.0;
+    let moonRot = math.atan2(eyeX - moonX, eyeZ - moonZ);
+    egui.gfxDrawMesh(g_moonMesh, g_blockTex, moonX, moonY, moonZ, moonRot, 13.0, 2);
+
+    // Drifting Blocky 3D Clouds along +X at y = 84
+    let drift = g_clockSec * 1.4;
+    for ci in 0..g_cloudSeeds.length() {
+        let cs = g_cloudSeeds[ci];
+        let rawX = cs[0] + drift - eyeX + 120.0;
+        let relX = rawX - math.floor(rawX / 240.0) * 240.0;
+        let cx = eyeX + relX - 120.0;
+        let cz = eyeZ + cs[1];
+        let sc = 9.0 * cs[2];
+        egui.gfxDrawMesh(g_cloudSlabMesh, g_blockTex, cx, 84.0, cz, 0.0, sc, 2);
+        egui.gfxDrawMesh(g_cloudSlabMesh, g_blockTex, cx + sc * 0.45, 84.2, cz + sc * 0.2, 0.0, sc * 0.72, 2);
+        egui.gfxDrawMesh(g_cloudQuadMesh, g_blockTex, cx, 84.0, cz, 0.0, sc * 0.65, 2);
+        egui.gfxDrawMesh(g_cloudQuadMesh, g_blockTex, cx, 84.0, cz, 1.5708, sc * 0.65, 2);
+    }
+}
+
+fn onFrame(ctx) {
+    if (!g_initDone) {
+        initEngine();
+    }
+
+    let dt = math.clamp(ctx.delta_ms() / 1000.0, 0.004, 0.05);
+    if (dt > 0.0) {
+        g_fpsSmooth = g_fpsSmooth * 0.9 + (1.0 / dt) * 0.1;
+    }
+    g_clockSec = g_clockSec + dt;
+    if (g_slotNameTimer > 0.0) { g_slotNameTimer = math.max(0.0, g_slotNameTimer - dt); }
+    if (g_toastTimer > 0.0) { g_toastTimer = math.max(0.0, g_toastTimer - dt); }
+    if (g_swingAnim > 0.0) { g_swingAnim = math.max(0.0, g_swingAnim - dt * 4.5); }
+
+    audio.stepAmbientMusic(g_audio, dt, g_cfg["musicOn"]);
+
+    let vw = g_vw;
+    let vh = g_vh;
+    let isPlay = (g_uiScreen == "play");
+    let isModal = (g_uiScreen == "inv" || g_uiScreen == "table" || g_uiScreen == "furnace" || g_uiScreen == "chest" || g_uiScreen == "pause");
+    let uiOpen = !isPlay;
+
+    let ctrlOut = controls.pollControls(g_ctrl, vw, vh, uiOpen, g_clockSec, g_cfg["touchPref"], g_cfg["sens"]);
+
+    if (ctrlOut["toggleFullscreen"]) {
+        g_isFullscreen = !g_isFullscreen;
+        native.window.setFullscreen(g_isFullscreen);
+        showToast(g_isFullscreen ? "Fullscreen ON" : "Fullscreen OFF");
+    }
+
+    if (isPlay || isModal) {
+        if (ctrlOut["toggleF3"]) { g_cfg["showF3"] = !g_cfg["showF3"]; }
+        if (ctrlOut["toggleMode"] && isPlay) { switchGameMode(); }
+        if (ctrlOut["toggleInv"]) {
+            if (g_uiScreen == "inv" || g_uiScreen == "table" || g_uiScreen == "furnace" || g_uiScreen == "chest") {
+                closeModalToPlay();
+            } else if (g_uiScreen == "play") {
+                g_uiScreen = "inv";
+                egui.setPointerLock(jhooth);
+            }
+        }
+        if (ctrlOut["togglePause"]) {
+            if (g_uiScreen == "inv" || g_uiScreen == "table" || g_uiScreen == "furnace" || g_uiScreen == "chest") {
+                closeModalToPlay();
+            } else if (g_uiScreen == "pause") {
+                enterPlayScreen();
+            } else if (g_uiScreen == "play") {
+                g_uiScreen = "pause";
+                egui.setPointerLock(jhooth);
+            }
+        }
+    }
+
+    let lookX = math.sin(g_player["yaw"]) * math.cos(g_player["pitch"]);
+    let lookY = math.sin(g_player["pitch"]);
+    let lookZ = -math.cos(g_player["yaw"]) * math.cos(g_player["pitch"]);
+
+    if (isPlay) {
+        // Desktop click on 3D play viewport seamlessly locks mouse pointer (no ugly floating button!)
+        if (!g_ctrl["touchMode"] && !egui.isPointerLocked() && egui.wasMousePressed(0)) {
+            egui.setPointerLock(sach);
+        }
+
+        if (ctrlOut["hotbarSelect"] >= 0 && ctrlOut["hotbarSelect"] != g_hotbarIdx) {
+            g_hotbarIdx = ctrlOut["hotbarSelect"];
+            g_slotNameTimer = 1.6;
+        }
+        if (ctrlOut["wheelStep"] != 0) {
+            g_hotbarIdx = (g_hotbarIdx + ctrlOut["wheelStep"] + 9) % 9;
+            g_slotNameTimer = 1.6;
+        }
+        if (ctrlOut["dropKey"]) {
+            let hs = g_inv[g_hotbarIdx];
+            if (hs["id"] > 0 && hs["count"] > 0) {
+                let dId = hs["id"];
+                let dDur = survival.getSlotDur(hs);
+                survival.consumeSlotOne(g_inv, g_hotbarIdx);
+                spawnDropEntity(
+                    dId, 1, dDur,
+                    g_player["x"] + lookX * 0.9,
+                    g_player["y"] + 1.35 + lookY * 0.5,
+                    g_player["z"] + lookZ * 0.9,
+                    lookX * 4.5, 2.2 + lookY * 2.0, lookZ * 4.5,
+                    0.65
+                );
+                g_swingAnim = 1.0;
+            }
+        }
+
+        g_todSec = g_todSec + dt;
+        if (g_todSec >= 240.0) { g_todSec = g_todSec - 240.0; }
+    } else if (g_uiScreen == "title" || g_uiScreen == "worlds" || g_uiScreen == "create_world" || (g_uiScreen == "settings" && g_settingsReturn == "title")) {
+        // Slow panoramic orbit on Title / Start screens
+        g_panoYaw = g_panoYaw + dt * 0.14;
+        g_player["yaw"] = g_panoYaw;
+        g_player["pitch"] = -0.22;
+    }
+
+    let sky = computeSkyState(g_todSec);
+    // Stream infinite chunks when entering a new chunk or filling initial view ring
+    if (isPlay) {
+        let scx = math.floor(g_player["x"] / 16.0);
+        let scz = math.floor(g_player["z"] / 16.0);
+        if (scx != g_lastStreamCx || scz != g_lastStreamCz) {
+            g_lastStreamCx = scx;
+            g_lastStreamCz = scz;
+            g_streamTicks = 48;
+        }
+        if (g_streamTicks > 0) {
+            world.streamAround(g_world, g_player["x"], g_player["z"], g_cfg["renderDist"], 1);
+            g_streamTicks = g_streamTicks - 1;
+        }
+    }
+    syncChunkMeshes(sky["mult"]);
+
+    if (isPlay) {
+        g_player["yaw"] = g_player["yaw"] + ctrlOut["yawDelta"];
+        g_player["pitch"] = math.clamp(g_player["pitch"] + ctrlOut["pitchDelta"], -1.48, 1.48);
+        lookX = math.sin(g_player["yaw"]) * math.cos(g_player["pitch"]);
+        lookY = math.sin(g_player["pitch"]);
+        lookZ = -math.cos(g_player["yaw"]) * math.cos(g_player["pitch"]);
+    }
+
+    let eyeX = g_player["x"];
+    let eyeY = g_player["y"] + physics.EYE_H + (isPlay ? 0.0 : 5.5);
+    let eyeZ = g_player["z"];
+
+    let target = raycast.castRay(worldBlockGetter, eyeX, eyeY, eyeZ, lookX, lookY, lookZ, 5.5);
+
+    if (isPlay) {
+        if (ctrlOut["flyToggle"] && g_modeCreative) {
+            g_player["flying"] = !g_player["flying"];
+            showToast(g_player["flying"] ? "Flight ON" : "Flight OFF");
+        }
+
+        let wasFlying = g_player["flying"];
+        let physRes = physics.stepPlayer(
+            g_player,
+            worldBlockGetter,
+            worldHasChunkAt,
+            ctrlOut["moveFwd"],
+            ctrlOut["moveRight"],
+            ctrlOut["jumpHeld"],
+            ctrlOut["crouchHeld"],
+            ctrlOut["sprintHeld"],
+            dt
+        );
+        if (wasFlying && !g_player["flying"]) {
+            showToast("Flight OFF");
+        }
+
+        let movingHoriz = (math.abs(ctrlOut["moveFwd"]) + math.abs(ctrlOut["moveRight"])) > 0.15;
+        let targetFov = g_cfg["fov"] + ((ctrlOut["sprintHeld"] && movingHoriz) ? 6.0 : 0.0);
+        g_fovCur = g_fovCur + (targetFov - g_fovCur) * math.clamp(dt * 10.0, 0.0, 1.0);
+
+        if (movingHoriz && (g_player["onGround"] || g_player["flying"] || physRes["inWater"])) {
+            g_walkBob = g_walkBob + dt * (ctrlOut["sprintHeld"] ? 11.5 : 8.5);
+            g_bobBlend = math.min(1.0, g_bobBlend + dt * 8.0);
+        } else {
+            g_bobBlend = math.max(0.0, g_bobBlend - dt * 8.0);
+        }
+
+        if (movingHoriz && (g_player["onGround"] || physRes["inWater"])) {
+            let footBid = world.getBlock(g_world, math.floor(g_player["x"]), math.floor(g_player["y"] - 0.15), math.floor(g_player["z"]));
+            if (footBid <= 0) {
+                footBid = world.getBlock(g_world, math.floor(g_player["x"]), math.floor(g_player["y"] - 0.6), math.floor(g_player["z"]));
+            }
+            let sg = (footBid > 0) ? blocks.getSoundGroup(footBid) : "grass";
+            audio.playMaterialStep(g_audio, sg, g_clockSec, physRes["inWater"]);
+        }
+
+        let mobDmg = survival.stepMobs(g_mobs, g_world, g_player, sky["isNight"], dt, g_modeCreative);
+        if (!g_modeCreative) {
+            if (physRes["fallDmg"] > 0) {
+                g_player["hp"] = math.max(0, g_player["hp"] - physRes["fallDmg"]);
+                audio.playSfx(g_audio, "hurt", 0.75, 1.0);
+            }
+            if (mobDmg > 0) {
+                g_player["hp"] = math.max(0, g_player["hp"] - mobDmg);
+                audio.playSfx(g_audio, "hurt", 0.75, 0.9);
+            }
+            if (physRes["inLava"]) {
+                g_player["lavaTimer"] = g_player["lavaTimer"] + dt;
+                if (g_player["lavaTimer"] >= 0.6) {
+                    g_player["lavaTimer"] = 0.0;
+                    g_player["hp"] = math.max(0, g_player["hp"] - 3);
+                    audio.playSfx(g_audio, "hurt", 0.8, 0.8);
+                }
+            }
+            if (physRes["headWater"]) {
+                g_player["air"] = math.max(0.0, g_player["air"] - dt);
+                if (g_player["air"] <= 0.0) {
+                    g_player["air"] = 1.0;
+                    g_player["hp"] = math.max(0, g_player["hp"] - 2);
+                    audio.playSfx(g_audio, "hurt", 0.65, 1.1);
+                }
+            } else {
+                g_player["air"] = 10.0;
+            }
+            g_player["hungerTimer"] = g_player["hungerTimer"] + dt;
+            if (g_player["hungerTimer"] >= 16.0) {
+                g_player["hungerTimer"] = 0.0;
+                if (g_player["hunger"] >= 16 && g_player["hp"] < 20) {
+                    g_player["hp"] = g_player["hp"] + 1;
+                }
+                if (movingHoriz && g_player["hunger"] > 0) {
+                    g_player["hunger"] = g_player["hunger"] - 1;
+                }
+            }
+            if (g_player["hp"] <= 0) {
+                g_uiScreen = "dead";
+                egui.setPointerLock(jhooth);
+            }
+        }
+
+        survival.stepFurnace(g_furnace, dt);
+        stepTnts(dt);
+        stepDrops(dt);
+        stepParticles(dt);
+
+        let heldSlot = g_inv[g_hotbarIdx];
+        if (ctrlOut["mineHeld"]) {
+            if (ctrlOut["attackTap"] || g_swingAnim <= 0.05) {
+                g_swingAnim = 1.0;
+            }
+            let hitMob = jhooth;
+            if (ctrlOut["attackTap"]) {
+                let atkRes = survival.tryAttackMobWithDrops(g_mobs, g_player, blocks.getAttackDamage(heldSlot["id"]));
+                hitMob = atkRes["hit"];
+                if (hitMob) {
+                    audio.playSfx(g_audio, "hurt", 0.65, 1.2);
+                    if (!g_modeCreative) {
+                        if (survival.damageToolSlot(g_inv, g_hotbarIdx, 1)) {
+                            showToast("Tool Broke!");
+                            audio.playSfx(g_audio, "breakWood", 0.7, 0.8);
+                        }
+                    }
+                    let mDrops = atkRes["drops"];
+                    for di in 0..mDrops.length() {
+                        let md = mDrops[di];
+                        spawnDropEntity(md["id"], md["count"], 0, md["x"], md["y"], md["z"], 0.0, 3.2, 0.0, 0.15);
+                    }
+                }
+            }
+            if (!hitMob && target["hit"]) {
+                let bx = target["bx"]; let by = target["by"]; let bz = target["bz"];
+                let bid = target["blockId"];
+                if (bx != g_mineBx || by != g_mineBy || bz != g_mineBz) {
+                    g_mineBx = bx; g_mineBy = by; g_mineBz = bz;
+                    g_mineProgress = 0.0;
+                }
+                if (g_modeCreative) {
+                    if (bid == blocks.BLOCK_CHEST) {
+                        let ck = survival.chestKey(bx, by, bz);
+                        if (g_world["chests"].has(ck)) { g_world["chests"].remove(ck); }
+                    }
+                    world.setBlock(g_world, bx, by, bz, blocks.BLOCK_AIR);
+                    spawnBlockParticles(bx, by, bz, bid, 8, 4.5);
+                    audio.playMaterialBreak(g_audio, blocks.getSoundGroup(bid));
+                    g_mineProgress = 0.0;
+                } else {
+                    let hard = blocks.getHardness(bid);
+                    if (hard < 100.0) {
+                        let spd = blocks.getToolSpeed(heldSlot["id"], bid);
+                        g_mineProgress = g_mineProgress + (dt * spd) / hard;
+                        if (g_mineProgress >= 1.0) {
+                            if (bid == blocks.BLOCK_CHEST) {
+                                let ck = survival.chestKey(bx, by, bz);
+                                if (g_world["chests"].has(ck)) {
+                                    let cSlots = g_world["chests"][ck];
+                                    for csi in 0..cSlots.length() {
+                                        let csl = cSlots[csi];
+                                        if (csl["id"] > 0 && csl["count"] > 0) {
+                                            spawnDropEntity(csl["id"], csl["count"], survival.getSlotDur(csl), bx + 0.5, by + 0.5, bz + 0.5, 0.0, 2.8, 0.0, 0.2);
+                                        }
+                                    }
+                                    g_world["chests"].remove(ck);
+                                }
+                            }
+                            world.setBlock(g_world, bx, by, bz, blocks.BLOCK_AIR);
+                            spawnBlockParticles(bx, by, bz, bid, 8, 4.5);
+                            let dropId = blocks.getDropId(bid);
+                            if (dropId > 0) {
+                                spawnDropEntity(dropId, 1, blocks.getToolMaxDurability(dropId), bx + 0.5, by + 0.5, bz + 0.5, 0.0, 3.2, 0.0, 0.18);
+                            }
+                            if (survival.damageToolSlot(g_inv, g_hotbarIdx, 1)) {
+                                showToast("Tool Broke!");
+                            }
+                            audio.playMaterialBreak(g_audio, blocks.getSoundGroup(bid));
+                            g_mineProgress = 0.0;
+                        }
+                    }
+                }
+            } else {
+                g_mineProgress = 0.0;
+            }
+        } else {
+            g_mineProgress = 0.0;
+        }
+
+        if (ctrlOut["placeTap"]) {
+            if (!tryEatHeld(heldSlot) && target["hit"]) {
+                let tId = target["blockId"];
+                let tBx = target["bx"]; let tBy = target["by"]; let tBz = target["bz"];
+                if (tId == blocks.BLOCK_CRAFTING_TABLE) {
+                    g_uiScreen = "table";
+                    egui.setPointerLock(jhooth);
+                    playUiClick();
+                } else if (tId == blocks.BLOCK_FURNACE) {
+                    g_uiScreen = "furnace";
+                    egui.setPointerLock(jhooth);
+                    playUiClick();
+                } else if (tId == blocks.BLOCK_CHEST) {
+                    g_activeChestPos = [tBx, tBy, tBz];
+                    g_activeChestInv = survival.getOrCreateChest(g_world["chests"], tBx, tBy, tBz);
+                    g_uiScreen = "chest";
+                    egui.setPointerLock(jhooth);
+                    audio.playSfx(g_audio, "chestOpen", 0.72, 1.0);
+                } else if (tId == blocks.BLOCK_TNT) {
+                    igniteTntAt(tBx, tBy, tBz, 3.0);
+                    g_swingAnim = 1.0;
+                    showToast("TNT Ignited!");
+                } else if (blocks.isDoor(tId)) {
+                    let nextDoor = (tId == blocks.BLOCK_DOOR_CLOSED) ? blocks.BLOCK_DOOR_OPEN : blocks.BLOCK_DOOR_CLOSED;
+                    world.setBlock(g_world, tBx, tBy, tBz, nextDoor);
+                    audio.playSfx(g_audio, "doorToggle", 0.75, 1.0);
+                    g_swingAnim = 1.0;
+                } else if (blocks.isPlaceable(heldSlot["id"]) && heldSlot["count"] > 0) {
+                    let px = tBx + target["nx"];
+                    let py = tBy + target["ny"];
+                    let pz = tBz + target["nz"];
+                    let needColCheck = blocks.isSolid(heldSlot["id"]);
+                    if (!needColCheck || !physics.overlapsBlock(g_player["x"], g_player["y"], g_player["z"], px, py, pz)) {
+                        if (world.setBlock(g_world, px, py, pz, heldSlot["id"])) {
+                            if (heldSlot["id"] == blocks.BLOCK_CHEST) {
+                                survival.getOrCreateChest(g_world["chests"], px, py, pz);
+                            }
+                            if (!g_modeCreative) {
+                                survival.consumeSlotOne(g_inv, g_hotbarIdx);
+                            }
+                            audio.playSfx(g_audio, "place", 0.65, 1.05);
+                            g_swingAnim = 1.0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 0: Sky (Sun, Moon & Drifting Clouds with no short-range fog washout)
+    egui.gfxBegin3D(eyeX, eyeY, eyeZ, g_player["yaw"], g_player["pitch"], g_fovCur, 0.5, 300.0, sky["r"], sky["g"], sky["b"], 400.0, 500.0);
+    drawSkyAndClouds(eyeX, eyeY, eyeZ, sky);
+    egui.gfxEnd3D();
+
+    // Pass 1: World Chunks, Mobs, Dropped Items, Primed TNT & Particles with camera-direction frustum cone culling
+    let fogMax = (g_cfg["renderDist"] * 16.0) + 12.0;
+    let fwdX = math.sin(g_player["yaw"]);
+    let fwdZ = -math.cos(g_player["yaw"]);
+    let steepPitch = math.abs(g_player["pitch"]) > 1.05;
+    let visChunks = [];
+    for ci in 0..g_chunkMeshKeys.length() {
+        let cm = g_chunkMeshes[g_chunkMeshKeys[ci]];
+        if (!steepPitch) {
+            let dx = (cm["cx"] * 16.0 + 8.0) - eyeX;
+            let dz = (cm["cz"] * 16.0 + 8.0) - eyeZ;
+            if ((dx * dx + dz * dz) > 576.0 && (dx * fwdX + dz * fwdZ) + 16.0 < 0.0) {
+                continue;
+            }
+        }
+        visChunks.push(cm);
+    }
+    egui.gfxBegin3D(eyeX, eyeY, eyeZ, g_player["yaw"], g_player["pitch"], g_fovCur, 0.1, 180.0, sky["r"], sky["g"], sky["b"], fogMax * 0.45, fogMax);
+    for vi in 0..visChunks.length() {
+        let cm = visChunks[vi];
+        if (cm["has0"]) { egui.gfxDrawMesh(cm["m0"], g_blockTex, 0.0, 0.0, 0.0, 0.0, 1.0, 0); }
+        if (cm["has1"]) { egui.gfxDrawMesh(cm["m1"], g_blockTex, 0.0, 0.0, 0.0, 0.0, 1.0, 1); }
+        if (cm["has2"]) { egui.gfxDrawMesh(cm["m2"], g_blockTex, 0.0, 0.0, 0.0, 0.0, 1.0, 2); }
+    }
+    survival.drawMobs3D(g_mobs, g_mobMeshes, g_blockTex);
+    drawDrops3D();
+    drawTnts3D();
+    drawParticles3D();
+    if (isPlay && target["hit"]) {
+        // Subtle crisp outline on aimed block
+        egui.gfxDrawMesh(g_outlineMesh, g_crackTex, target["bx"] + 0.5, target["by"] + 0.5, target["bz"] + 0.5, 0.0, 1.004, 2);
+        if (g_mineProgress > 0.04) {
+            let st = math.min(9, math.floor(g_mineProgress * 9.5));
+            if (st != g_lastCrackStage) {
+                g_lastCrackStage = st;
+                mesher.setCrackCubeStage(g_crackMesh, st);
+            }
+            egui.gfxDrawMesh(g_crackMesh, g_crackTex, target["bx"] + 0.5, target["by"] + 0.5, target["bz"] + 0.5, 0.0, 1.008, 2);
+        }
+    }
+    egui.gfxEnd3D();
+
+    // Pass 2: First-Person Held Item / Hand with walk bobbing & -45 deg swing animation
+    if (isPlay) {
+        let heldId = g_inv[g_hotbarIdx]["id"];
+        let hm = getDropItemMesh(heldId);
+        let sw = math.sin(g_swingAnim * 3.14159);
+        let bobX = math.cos(g_walkBob) * 0.015 * g_bobBlend;
+        let bobY = math.abs(math.sin(g_walkBob)) * 0.018 * g_bobBlend;
+        let hx = ((heldId <= 0) ? 0.24 : 0.21) + bobX - sw * 0.08;
+        let hy = ((heldId <= 0) ? -0.20 : -0.17) + bobY - sw * 0.07;
+        let hz = ((heldId <= 0) ? -0.40 : -0.37) - sw * 0.06;
+        let hRot = ((heldId <= 0) ? 0.18 : 0.55) - sw * 0.785;
+        let hScale = (heldId <= 0) ? 0.34 : (blocks.isPlaceable(heldId) ? 0.13 : 0.24);
+        egui.gfxBegin3D(0.0, 0.0, 0.0, 0.0, 0.0, g_fovCur, 0.20, 160.0, sky["r"], sky["g"], sky["b"], 400.0, 500.0);
+        egui.gfxDrawMesh(hm, g_blockTex, hx, hy, hz, hRot, hScale, 0);
+        egui.gfxEnd3D();
+    }
+
+    // 2D UI Overlay (strictly exclusive screen state — zero overlap!)
+    ctx.central_panel((ui) => {
+        let p = ui.painter();
+        let aw = ui.available_width();
+        let ah = ui.available_height();
+        if (aw > 100.0) { g_vw = aw; vw = aw; }
+        if (ah > 100.0) { g_vh = ah; vh = ah; }
+
+        if (g_uiScreen == "play") {
+            drawPlayHud(p, vw, vh, target);
+        } else if (g_uiScreen == "inv" || g_uiScreen == "table" || g_uiScreen == "furnace" || g_uiScreen == "chest") {
+            drawInventoryScreens(ui, p, vw, vh);
+        } else {
+            drawTitleAndMenuScreens(ui, p, vw, vh);
+        }
+    });
+}
+
+egui.app("MEMEcraft", onFrame);
