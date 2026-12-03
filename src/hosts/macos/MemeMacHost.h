@@ -893,6 +893,24 @@ inline void bindMacClipboard(UiSession &session) {
 inline void bindMacNativeHooks(UiSession &session, NSWindow *win, NSView *view) {
     MemeAppleHost::installAudioHook();
     auto &h = MemeNative::hooks();
+    h.assetExists = [](const std::string &relPath) -> bool {
+        @autoreleasepool {
+            std::string cleanRel;
+            if (!MemeNative::detail::normalizeAssetRelPath(relPath, cleanRel)) return false;
+            NSString *rp = [[NSBundle mainBundle] resourcePath];
+            if (!rp) return false;
+            return MemeNative::detail::probeAssetDir(std::filesystem::path([rp UTF8String]) / "assets", cleanRel, nullptr);
+        }
+    };
+    h.readAssetBytes = [](const std::string &relPath, std::vector<uint8_t> &out) -> bool {
+        @autoreleasepool {
+            std::string cleanRel;
+            if (!MemeNative::detail::normalizeAssetRelPath(relPath, cleanRel)) return false;
+            NSString *rp = [[NSBundle mainBundle] resourcePath];
+            if (!rp) return false;
+            return MemeNative::detail::probeAssetDir(std::filesystem::path([rp UTF8String]) / "assets", cleanRel, &out);
+        }
+    };
     h.dispatchMainThread = [](std::function<void()> fn) {
         if (std::getenv("MEME_HEADLESS") != nullptr) { if (fn) fn(); return; }
         dispatch_async(dispatch_get_main_queue(), ^{ if (fn) fn(); });

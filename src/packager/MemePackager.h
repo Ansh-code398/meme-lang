@@ -43,6 +43,7 @@ struct PackageConfig {
     std::string categories = "Utility;";
     std::string webRenderer;
     bool installShortcut = false;
+    std::vector<std::string> assetDirs;
     std::vector<MemeWebDom::FontFaceConfig> fonts;
     MemePermissions::PlatformPermissionsConfig permissions;
 };
@@ -447,17 +448,78 @@ inline PackageConfig mergeTapriConfig(const std::filesystem::path &srcPath, cons
     PackageConfig cfg;
     std::filesystem::path absSrc = std::filesystem::absolute(srcPath);
     std::vector<std::filesystem::path> cands;
+    std::filesystem::path projectDir;
     if (absSrc.has_parent_path()) {
         std::filesystem::path pdir = absSrc.parent_path();
+        projectDir = (pdir.filename() == "src" && pdir.has_parent_path()) ? pdir.parent_path() : pdir;
         cands.push_back(pdir / "tapri.json");
         if (pdir.filename() == "src" && pdir.has_parent_path()) {
             cands.push_back(pdir.parent_path() / "tapri.json");
         }
     }
+    std::unordered_set<std::string> seenAssetDirs;
+    auto isInsideDir = [](const std::filesystem::path &cand, const std::filesystem::path &root) -> bool {
+        if (root.empty()) return false;
+        std::error_code ec;
+        std::filesystem::path cCand = std::filesystem::weakly_canonical(cand, ec);
+        if (ec || cCand.empty()) return false;
+        std::filesystem::path cRoot = std::filesystem::weakly_canonical(root, ec);
+        if (ec || cRoot.empty()) return false;
+        auto itC = cCand.begin();
+        auto itR = cRoot.begin();
+        for (; itR != cRoot.end(); ++itR, ++itC) {
+            if (itC == cCand.end() || *itC != *itR) return false;
+        }
+        return true;
+    };
+    auto hasTraversalOrAbs = [](const std::string &raw, bool allowAbs) -> bool {
+        if (raw.empty() || raw.find('\0') != std::string::npos) return true;
+        std::string norm = raw;
+        for (char &ch : norm) {
+            if (ch == '\\') ch = '/';
+        }
+        if (!allowAbs) {
+            if (norm.front() == '/') return true;
+            if (norm.size() >= 2 && std::isalpha(static_cast<unsigned char>(norm[0])) && norm[1] == ':') return true;
+        }
+        size_t pos = 0;
+        while (pos <= norm.size()) {
+            size_t slash = norm.find('/', pos);
+            std::string seg = (slash == std::string::npos) ? norm.substr(pos) : norm.substr(pos, slash - pos);
+            if (seg == "..") return true;
+            if (slash == std::string::npos) break;
+            pos = slash + 1;
+        }
+        return false;
+    };
     std::filesystem::path tapriDir;
+    auto addAssetCandidate = [&](const std::string &raw, const std::filesystem::path &baseDir, bool enforceRoot) {
+        if (hasTraversalOrAbs(raw, !enforceRoot)) return;
+        std::string norm = raw;
+        for (char &ch : norm) {
+            if (ch == '\\') ch = '/';
+        }
+        std::filesystem::path p(norm);
+        if (p.is_relative()) {
+            if (baseDir.empty()) return;
+            p = baseDir / p;
+        }
+        std::error_code ec;
+        if (!std::filesystem::exists(p, ec) || ec) return;
+        std::filesystem::path rootBound = !tapriDir.empty() ? tapriDir : projectDir;
+        if (enforceRoot && !rootBound.empty() && !isInsideDir(p, rootBound)) return;
+        std::filesystem::path canon = std::filesystem::weakly_canonical(p, ec);
+        if (ec || canon.empty()) return;
+        if (enforceRoot && !rootBound.empty() && !isInsideDir(canon, rootBound)) return;
+        std::string key = canon.string();
+        if (seenAssetDirs.insert(key).second) {
+            cfg.assetDirs.push_back(key);
+        }
+    };
     for (const auto &tp : cands) {
         if (!std::filesystem::exists(tp)) continue;
         tapriDir = tp.parent_path();
+        projectDir = tapriDir;
         std::ifstream tf(tp);
         if (!tf.is_open()) break;
         std::ostringstream ss;
@@ -510,6 +572,18 @@ inline PackageConfig mergeTapriConfig(const std::filesystem::path &srcPath, cons
             auto sit = root.obj.find("strictPermissions");
             if (sit != root.obj.end() && sit->second.kind == TinyJsonVal::J_BOOL) {
                 cfg.permissions.strictMode = sit->second.bval;
+            }
+            auto ait = root.obj.find("assets");
+            if (ait != root.obj.end()) {
+                if (ait->second.kind == TinyJsonVal::J_STR) {
+                    addAssetCandidate(ait->second.sval, tapriDir, true);
+                } else if (ait->second.kind == TinyJsonVal::J_ARR) {
+                    for (const auto &ae : ait->second.arr) {
+                        if (ae.kind == TinyJsonVal::J_STR) {
+                            addAssetCandidate(ae.sval, tapriDir, true);
+                        }
+                    }
+                }
             }
             auto pit = root.obj.find("permissions");
             if (pit != root.obj.end()) {
@@ -580,6 +654,16 @@ inline PackageConfig mergeTapriConfig(const std::filesystem::path &srcPath, cons
     if (overrides.installShortcut) cfg.installShortcut = true;
     if (!overrides.fonts.empty()) cfg.fonts = overrides.fonts;
     if (overrides.permissions.hasPermissionsBlock) cfg.permissions = overrides.permissions;
+    for (const auto &oa : overrides.assetDirs) {
+        addAssetCandidate(oa, projectDir, false);
+    }
+    if (!projectDir.empty()) {
+        std::error_code ec;
+        std::filesystem::path autoAssets = projectDir / "assets";
+        if (std::filesystem::is_directory(autoAssets, ec) && !ec) {
+            addAssetCandidate("assets", projectDir, true);
+        }
+    }
     return cfg;
 }
 
@@ -679,6 +763,8 @@ inline PackageResult packageForTarget(
         if (MemePlatform::isKnownConcretePlatform(normTargetPlat)) {
             bootInject << "        MemeNative::setBuildTarget(\"" << MemeNative::detail::jsonEscape(normTargetPlat) << "\");\n";
         }
+        bootInject << "        MemeNative::setPackageName(\"" << MemeNative::detail::jsonEscape(pkgName) << "\");\n";
+        bootInject << "        MemeNative::setPackagedMode(true);\n";
         if (cfg.permissions.hasPermissionsBlock || !declaredCaps.empty()) {
             bootInject << "        std::vector<std::string> _declCaps = {";
             for (size_t i = 0; i < declaredCaps.size(); ++i) {
@@ -750,6 +836,64 @@ inline PackageResult packageForTarget(
     std::filesystem::create_directories(workDir);
     std::filesystem::path cppPath = workDir / (pkgName + "_gen.cpp");
     detail::writeFileText(cppPath, cppCode);
+
+    std::filesystem::path stagedAssetsDir = workDir / "staged_assets";
+    bool hasAssets = false;
+    size_t totalAssetBytes = 0;
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(stagedAssetsDir, ec);
+        auto isWithinEntry = [](const std::filesystem::path &cand, const std::filesystem::path &root) -> bool {
+            std::error_code iec;
+            std::filesystem::path cCand = std::filesystem::weakly_canonical(cand, iec);
+            std::filesystem::path cRoot = std::filesystem::weakly_canonical(root, iec);
+            if (iec || cCand.empty() || cRoot.empty()) return false;
+            auto itC = cCand.begin(), itR = cRoot.begin();
+            for (; itR != cRoot.end(); ++itR, ++itC) {
+                if (itC == cCand.end() || *itC != *itR) return false;
+            }
+            return true;
+        };
+        for (const auto &entryStr : cfg.assetDirs) {
+            std::filesystem::path srcEntry(entryStr);
+            if (!std::filesystem::exists(srcEntry, ec) || ec) continue;
+            if (std::filesystem::is_directory(srcEntry, ec) && !ec) {
+                for (std::filesystem::recursive_directory_iterator it(srcEntry, std::filesystem::directory_options::skip_permission_denied, ec), end;
+                     it != end && !ec; it.increment(ec)) {
+                    if (!it->is_regular_file(ec) || ec) continue;
+                    if (!isWithinEntry(it->path(), srcEntry)) continue;
+                    std::filesystem::path rel = std::filesystem::relative(it->path(), srcEntry, ec);
+                    if (ec || rel.empty() || rel.is_absolute()) continue;
+                    bool badRel = false;
+                    for (const auto &part : rel) {
+                        if (part == "..") { badRel = true; break; }
+                    }
+                    if (badRel) continue;
+                    std::filesystem::path dst = stagedAssetsDir / rel;
+                    std::filesystem::create_directories(dst.parent_path(), ec);
+                    if (std::filesystem::copy_file(it->path(), dst, std::filesystem::copy_options::overwrite_existing, ec) && !ec) {
+                        hasAssets = true;
+                        totalAssetBytes += static_cast<size_t>(std::filesystem::file_size(dst, ec));
+                    }
+                }
+            } else if (std::filesystem::is_regular_file(srcEntry, ec) && !ec) {
+                std::filesystem::create_directories(stagedAssetsDir, ec);
+                std::filesystem::path dst = stagedAssetsDir / srcEntry.filename();
+                if (std::filesystem::copy_file(srcEntry, dst, std::filesystem::copy_options::overwrite_existing, ec) && !ec) {
+                    hasAssets = true;
+                    totalAssetBytes += static_cast<size_t>(std::filesystem::file_size(dst, ec));
+                }
+            }
+        }
+    }
+    auto copyAssetsTo = [&](const std::filesystem::path &destAssetsDir) {
+        if (!hasAssets) return;
+        std::error_code ec;
+        std::filesystem::remove_all(destAssetsDir, ec);
+        std::filesystem::create_directories(destAssetsDir, ec);
+        std::filesystem::copy(stagedAssetsDir, destAssetsDir,
+            std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
+    };
 
     auto finishOk = [&](const std::string &primary, const std::vector<std::string> &arts) {
         auto t1 = std::chrono::high_resolution_clock::now();
@@ -825,6 +969,9 @@ inline PackageResult packageForTarget(
 )" + macUsageXml + urlTypesXml + R"(</dict></plist>)";
         detail::writeFileText(appBundle / "Contents" / "Info.plist", plist);
         detail::writeFileText(appBundle / "Contents" / "PkgInfo", "APPL????");
+        if (hasAssets) {
+            copyAssetsTo(resDir / "assets");
+        }
 
         std::filesystem::path entitlementsPath = workDir / (pkgName + "_entitlements.plist");
         std::ostringstream entXml;
@@ -886,6 +1033,9 @@ inline PackageResult packageForTarget(
         std::vector<std::string> macArts = {
             appBundle.string(), binPath.string(), icnsPath.string(), shortcutCmdPath.string()
         };
+        if (hasAssets) {
+            macArts.push_back((resDir / "assets").string());
+        }
 #if defined(__APPLE__)
         if (cfg.installShortcut) {
             std::error_code ec;
@@ -1037,7 +1187,12 @@ inline PackageResult packageForTarget(
             detail::execCmd("wscript //B //Nologo \"" + vbsPath.string() + "\"", vout);
         }
 #endif
-        return finishOk(exePath.string(), {exePath.string(), icoPath.string(), vbsPath.string(), ps1Path.string()});
+        std::vector<std::string> winArts = {exePath.string(), icoPath.string(), vbsPath.string(), ps1Path.string()};
+        if (hasAssets) {
+            copyAssetsTo(outBase / "assets");
+            winArts.push_back((outBase / "assets").string());
+        }
+        return finishOk(exePath.string(), winArts);
     }
 
     auto makeLinuxDesktop = [&]() {
@@ -1063,6 +1218,33 @@ inline PackageResult packageForTarget(
         }
         js << "]\n}\n";
         return js.str();
+    };
+
+    auto appendStagedAssets = [&](std::vector<ArchiveFileEntry> &entries, const std::string &prefix, bool includeDirs) {
+        if (!hasAssets) return;
+        std::error_code ec;
+        std::vector<std::string> relDirs;
+        std::vector<std::string> relFiles;
+        for (std::filesystem::recursive_directory_iterator it(stagedAssetsDir, ec), end; it != end && !ec; it.increment(ec)) {
+            std::filesystem::path rel = std::filesystem::relative(it->path(), stagedAssetsDir, ec);
+            if (ec || rel.empty()) continue;
+            if (it->is_directory(ec) && !ec) {
+                relDirs.push_back(rel.generic_string());
+            } else if (it->is_regular_file(ec) && !ec) {
+                relFiles.push_back(rel.generic_string());
+            }
+        }
+        std::sort(relDirs.begin(), relDirs.end());
+        std::sort(relFiles.begin(), relFiles.end());
+        if (includeDirs) {
+            entries.push_back({prefix + "/", {}, 0755, true});
+            for (const auto &d : relDirs) {
+                entries.push_back({prefix + "/" + d + "/", {}, 0755, true});
+            }
+        }
+        for (const auto &f : relFiles) {
+            entries.push_back({prefix + "/" + f, detail::readFileBytes(stagedAssetsDir / std::filesystem::path(f)), 0644, false});
+        }
     };
 
     if (target == "deb") {
@@ -1094,9 +1276,10 @@ inline PackageResult packageForTarget(
             {"./usr/share/pixmaps/", {}, 0755, true},
             {"./usr/share/pixmaps/" + pkgName + ".png", icon256, 0644, false},
         };
+        appendStagedAssets(dataEntries, "./usr/share/" + pkgName + "/assets", true);
         auto dataGz = gzipBytes(buildTar(dataEntries));
 
-        size_t kb = std::max<size_t>(1, (elfBytes.size() + desktop.size() + icon256.size()) / 1024);
+        size_t kb = std::max<size_t>(1, (elfBytes.size() + desktop.size() + icon256.size() + totalAssetBytes) / 1024);
         std::string control = "Package: " + pkgName + "\nVersion: " + cfg.version + "\nArchitecture: amd64\n"
                               "Maintainer: " + cfg.author + " <dev@memelang.dev>\nInstalled-Size: " + std::to_string(kb) +
                               "\nSection: utils\nPriority: optional\nDescription: " + cfg.description + "\n";
@@ -1158,6 +1341,11 @@ inline PackageResult packageForTarget(
             debArts.push_back(installedBin.string());
             debArts.push_back(appDesktop.string());
             debArts.push_back(userDesktop.string());
+            if (hasAssets) {
+                std::filesystem::path userAssetsDir = homeDir / ".local" / "share" / pkgName / "assets";
+                copyAssetsTo(userAssetsDir);
+                debArts.push_back(userAssetsDir.string());
+            }
         }
 #endif
         return finishOk(debPath.string(), debArts);
@@ -1181,6 +1369,7 @@ inline PackageResult packageForTarget(
             {"/usr/share/icons/hicolor/256x256/apps/" + pkgName + ".png", icon256, 0644, false},
             {"/usr/share/pixmaps/" + pkgName + ".png", icon256, 0644, false},
         };
+        appendStagedAssets(files, "/usr/share/" + pkgName + "/assets", false);
         auto rpmBytes = buildRpmPackage(pkgName, cfg.version, "1", "x86_64", cfg.description, files);
         std::filesystem::path rpmPath = outBase / (pkgName + "-" + cfg.version + "-1.x86_64.rpm");
         detail::writeFileBytes(rpmPath, rpmBytes);
@@ -1212,8 +1401,9 @@ inline PackageResult packageForTarget(
             {"./usr/share/pixmaps/", {}, 0755, true},
             {"./usr/share/pixmaps/" + pkgName + ".png", icon128, 0644, false},
         };
+        appendStagedAssets(dataEntries, "./usr/share/" + pkgName + "/assets", true);
         auto dataGz = gzipBytes(buildTar(dataEntries));
-        size_t kb = std::max<size_t>(1, (elfBytes.size() + icon128.size()) / 1024);
+        size_t kb = std::max<size_t>(1, (elfBytes.size() + icon128.size() + totalAssetBytes) / 1024);
         std::string control = "Package: " + pkgName + "\nVersion: " + cfg.version + "\nArchitecture: x86_64\n"
                               "Maintainer: " + cfg.author + " <dev@memelang.dev>\nInstalled-Size: " + std::to_string(kb) +
                               "\nSection: utils\nDescription: " + cfg.description + "\n";
@@ -1436,7 +1626,11 @@ public class MemeNativeActivity extends NativeActivity {
             res.error = "aapt2 link failed:\n" + out;
             return res;
         }
+        if (hasAssets) {
+            copyAssetsTo(stage / "assets");
+        }
         std::string zipItems = hasDex ? "lib classes.dex" : "lib";
+        if (hasAssets) zipItems += " assets";
         if (detail::execCmd("cd \"" + stage.string() + "\" && zip -0 -r \"" + resApk.string() + "\" " + zipItems, out) != 0) {
             res.error = "zip .so/.dex injection failed:\n" + out;
             return res;
@@ -1571,6 +1765,9 @@ public class MemeNativeActivity extends NativeActivity {
         }
         writeIosIcons(devApp);
         writeIosPlist(devApp / "Info.plist", "iPhoneOS");
+        if (hasAssets) {
+            copyAssetsTo(devApp / "assets");
+        }
         detail::execCmd("codesign --force --sign - \"" + devApp.string() + "\"", out);
 
         std::filesystem::path ipaPath = outBase / (appName + ".ipa");
@@ -1597,6 +1794,9 @@ public class MemeNativeActivity extends NativeActivity {
         if (detail::execCmd(cmdSim, out) == 0) {
             writeIosIcons(simApp);
             writeIosPlist(simApp / "Info.plist", "iPhoneSimulator");
+            if (hasAssets) {
+                copyAssetsTo(simApp / "assets");
+            }
             detail::execCmd("codesign --force --sign - \"" + simApp.string() + "\"", out);
         }
         return finishOk(ipaPath.string(), {ipaPath.string(), simApp.string()});
@@ -1753,6 +1953,10 @@ public class MemeNativeActivity extends NativeActivity {
                 webArts.push_back(dstEvalJs.string());
                 webArts.push_back(dstEvalWasm.string());
             }
+            if (hasAssets) {
+                copyAssetsTo(webDir / "assets");
+                webArts.push_back((webDir / "assets").string());
+            }
             return finishOk(htmlPath.string(), webArts);
         }
 
@@ -1768,7 +1972,32 @@ public class MemeNativeActivity extends NativeActivity {
         std::string envPrefix;
         std::filesystem::path emConfig = repoRoot / "tools" / "emsdk" / ".emscripten";
         if (std::filesystem::exists(emConfig)) {
-            envPrefix = "EM_CONFIG=\"" + emConfig.string() + "\" ";
+            envPrefix += "EM_CONFIG=\"" + emConfig.string() + "\" ";
+        }
+        const char *existingEmsdkPy = std::getenv("EMSDK_PYTHON");
+        if (!existingEmsdkPy || !*existingEmsdkPy) {
+            std::filesystem::path emPythonDir = repoRoot / "tools" / "emsdk" / "python";
+            std::error_code pyEc;
+            if (std::filesystem::is_directory(emPythonDir, pyEc) && !pyEc) {
+                std::filesystem::path foundPy;
+                for (const auto &entry : std::filesystem::directory_iterator(emPythonDir, pyEc)) {
+                    if (pyEc) break;
+                    if (!entry.is_directory(pyEc) || pyEc) continue;
+                    std::filesystem::path cand = entry.path() / "bin" / "python3";
+                    if (std::filesystem::exists(cand, pyEc) && !pyEc) {
+                        foundPy = cand;
+                        break;
+                    }
+                    std::filesystem::path candExe = entry.path() / "python.exe";
+                    if (std::filesystem::exists(candExe, pyEc) && !pyEc) {
+                        foundPy = candExe;
+                        break;
+                    }
+                }
+                if (!foundPy.empty()) {
+                    envPrefix += "EMSDK_PYTHON=\"" + foundPy.string() + "\" ";
+                }
+            }
         }
 
         std::string exportedFns = "'[\"_meme_web_start\",\"_meme_web_render\",\"_meme_web_get_mesh_vertices\","
@@ -1785,10 +2014,17 @@ public class MemeNativeActivity extends NativeActivity {
                                   "\"_meme_web_get_3d_mesh_version\",\"_meme_web_get_3d_vertex_ptr\",\"_meme_web_get_3d_vertex_bytes\",\"_meme_web_get_3d_index_ptr\",\"_meme_web_get_3d_index_bytes\","
                                   "\"_meme_web_set_clipboard\",\"_meme_web_get_clipboard\",\"_meme_web_agent_act\",\"_meme_web_set_route\","
                                   "\"_meme_native_complete_async\",\"_meme_native_complete_perm_async\",\"_malloc\",\"_free\"]'";
+        std::filesystem::path dataPath = webDir / (pkgName + ".data");
+        if (!hasAssets) {
+            std::error_code ec;
+            std::filesystem::remove(dataPath, ec);
+        }
+        std::string preloadArg = hasAssets ? (" --preload-file \"" + stagedAssetsDir.string() + "@/assets\"") : "";
         std::string cmd = envPrefix + "\"" + empp + "\" -std=c++20 -O3 -fexceptions -DMEME_HOST_PROVIDES_MAIN -lidbfs.js "
                           "-I\"" + repoRoot.string() + "\" -s WASM=1 -s EXPORTED_FUNCTIONS=" + exportedFns + " "
                           "-s EXPORTED_RUNTIME_METHODS='[\"ccall\",\"cwrap\",\"UTF8ToString\",\"stringToUTF8\",\"HEAPU8\",\"HEAPU32\",\"HEAP32\",\"HEAPF32\",\"HEAP16\",\"FS\",\"IDBFS\"]' "
-                          "-s STACK_SIZE=4194304 -s INITIAL_MEMORY=33554432 -s ALLOW_MEMORY_GROWTH=1 \"" + cppPath.string() + "\"" + evalFlagsNoLang + " -o \"" + jsPath.string() + "\"";
+                          "-s STACK_SIZE=4194304 -s INITIAL_MEMORY=67108864 -s ALLOW_MEMORY_GROWTH=1" + preloadArg +
+                          " \"" + cppPath.string() + "\"" + evalFlagsNoLang + " -o \"" + jsPath.string() + "\"";
         if (verbose) std::cout << "[package:web] " << cmd << "\n";
         std::string out;
         if (detail::execCmd(cmd, out) != 0) {
@@ -1810,17 +2046,21 @@ public class MemeNativeActivity extends NativeActivity {
         };
         mixFileHash(jsPath);
         mixFileHash(wasmPath);
+        bool hasDataFile = std::filesystem::exists(dataPath);
+        if (hasDataFile) mixFileHash(dataPath);
         std::ostringstream hss;
         hss << std::hex << (bHash & 0xffffffffULL);
         std::string htmlShell = MemeWebHost::generateZeroDomHtmlShell(pkgName + ".js?v=" + hss.str(), displayTitle, cfg.themeColor, true, permissionsPolicy);
         detail::writeFileText(htmlPath, htmlShell);
         detail::writeFileText(notFoundPath, htmlShell);
 
-        return finishOk(htmlPath.string(), {
+        std::vector<std::string> webArts = {
             htmlPath.string(), jsPath.string(), wasmPath.string(), favPath.string(),
             icon192Path.string(), icon512Path.string(), manifestWebPath.string(),
             vercelPath.string(), redirectsPath.string(), notFoundPath.string()
-        });
+        };
+        if (hasDataFile) webArts.push_back(dataPath.string());
+        return finishOk(htmlPath.string(), webArts);
     }
 
     if (target == "all") {

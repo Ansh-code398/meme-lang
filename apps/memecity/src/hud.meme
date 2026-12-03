@@ -1,0 +1,578 @@
+// apps/memecity/src/hud.meme
+// Classic GTA HUD, Real-Road/Building Circle-Clamped GPS Radar Minimap, Interactive Full Map & Menus
+
+import "egui";
+import "math";
+import "./city.meme" as city;
+import "./vehicles.meme" as vehicles;
+import "./combat.meme" as combat;
+import "./missions.meme" as missions;
+import "./audio.meme" as audio;
+import "./gps.meme" as gps;
+
+fn drawBtn(p, x, y, w, h, label, hover, accent) {
+    let bg = hover ? (accent ? "#f59e0b" : "#334155") : (accent ? "#d97706" : "#1e293b");
+    let bd = hover ? "#fde047" : (accent ? "#fbbf24" : "#475569");
+    p.rect_filled(x + 3.0, y + 3.0, w, h, 6.0, "#020617", 0.55);
+    p.rect_filled(x, y, w, h, 6.0, bg, 0.94);
+    p.rect_stroke(x, y, w, h, 6.0, 2.0, bd, 1.0);
+    let tx = x + math.max(12.0, w * 0.5 - label.length() * 4.2);
+    p.text(tx, y + h * 0.5 - 8.0, label, 15.0, accent ? "#090d16" : "#f8fafc", 700, jhooth, 1.0);
+}
+
+fn hitRect(mx, my, x, y, w, h) {
+    return mx >= x && mx <= x + w && my >= y && my <= y + h;
+}
+
+fn drawCircleClippedRect(p, cx, cy, rClip, x0, y0, x1, y1, col, alpha) {
+    let cy0 = math.max(y0, cy - rClip);
+    let cy1 = math.min(y1, cy + rClip);
+    if (cy1 <= cy0 + 0.5) { return; }
+
+    let slices = ((cy1 - cy0) > 22.0) ? 3 : 1;
+    let sliceH = (cy1 - cy0) / slices;
+    for si in 0..slices {
+        let sy0 = cy0 + si * sliceH;
+        let sy1 = sy0 + sliceH;
+        let maxAbsY = math.max(math.abs(sy0 - cy), math.abs(sy1 - cy));
+        if (maxAbsY >= rClip) { continue; }
+        let maxDx = math.sqrt(rClip * rClip - maxAbsY * maxAbsY);
+        let sx0 = math.max(x0, cx - maxDx);
+        let sx1 = math.min(x1, cx + maxDx);
+        if (sx1 > sx0 + 0.5) {
+            p.rect_filled(sx0, sy0, sx1 - sx0, sy1 - sy0, 0.0, col, alpha);
+        }
+    }
+}
+
+fn clampPointToCircle(dx, dy, maxR) {
+    let d2 = dx * dx + dy * dy;
+    if (d2 <= maxR * maxR || d2 < 0.0001) {
+        return [dx, dy];
+    }
+    let s = maxR / math.sqrt(d2);
+    return [dx * s, dy * s];
+}
+
+fn landmarkColor(kind) {
+    if (kind == city.LM_SAFEHOUSE) { return "#4ade80"; }
+    if (kind == city.LM_SPRAY)     { return "#22d3ee"; }
+    if (kind == city.LM_AMMU)      { return "#f87171"; }
+    if (kind == city.LM_HOSPITAL)  { return "#ffffff"; }
+    if (kind == city.LM_BANK)      { return "#facc15"; }
+    if (kind == city.LM_POLICE)    { return "#60a5fa"; }
+    if (kind == city.LM_STADIUM)   { return "#c084fc"; }
+    return "#fb923c";
+}
+
+fn formatGpsDist(distM) {
+    let d = math.max(0.0, distM);
+    if (d >= 1000.0) {
+        return string(math.floor(d / 100.0) / 10.0) + " km";
+    }
+    return string(math.floor(d)) + " m";
+}
+
+fn drawRadarMinimap(p, vw, vh, pl, pol, ms, cityObj, gpsObj) {
+    let rad = math.clamp(vw * 0.085, 62.0, 88.0);
+    let cx = 22.0 + rad;
+    let cy = vh - 22.0 - rad;
+    let zoom = rad / 185.0; // Shows 185m world radius cleanly
+    let rClip = rad - 3.5;
+
+    // Outer Frame & Backdrop
+    p.circle_filled(cx, cy, rad + 4.0, "#020617", 0.88);
+    p.circle_filled(cx, cy, rad, "#111827", 0.94);
+
+    // Real MCW1 Water Rects
+    let wrs = cityObj["waterRects"];
+    for wi in 0..wrs.length() {
+        let wr = wrs[wi];
+        let x0 = cx + (wr["minX"] - pl["x"]) * zoom;
+        let x1 = cx + (wr["maxX"] - pl["x"]) * zoom;
+        let y0 = cy + (wr["minZ"] - pl["z"]) * zoom;
+        let y1 = cy + (wr["maxZ"] - pl["z"]) * zoom;
+        drawCircleClippedRect(p, cx, cy, rClip, x0, y0, x1, y1, "#1d4ed8", 0.62);
+    }
+
+    // Real MCW1 Road Rects & Building Footprints via 100m mapGrid
+    let grid = gpsObj["mapGrid"];
+    let rCells = grid["roadCells"];
+    let bCells = grid["bldgCells"];
+    let pgx = math.floor(pl["x"] / gps.MAP_CELL_SIZE);
+    let pgz = math.floor(pl["z"] / gps.MAP_CELL_SIZE);
+
+    for ox in -2..3 {
+        for oz in -2..3 {
+            let ck = gps.mapCellKey(pgx + ox, pgz + oz);
+            if (rCells.has(ck)) {
+                let rList = rCells[ck];
+                for ri in 0..rList.length() {
+                    let rr = rList[ri];
+                    let x0 = cx + (rr["minX"] - pl["x"]) * zoom;
+                    let x1 = cx + (rr["maxX"] - pl["x"]) * zoom;
+                    let y0 = cy + (rr["minZ"] - pl["z"]) * zoom;
+                    let y1 = cy + (rr["maxZ"] - pl["z"]) * zoom;
+                    let rCol = (rr["hw"] >= 7.5) ? "#64748b" : "#475569";
+                    drawCircleClippedRect(p, cx, cy, rClip, x0, y0, x1, y1, rCol, 0.92);
+                }
+            }
+        }
+    }
+
+    for ox2 in -2..3 {
+        for oz2 in -2..3 {
+            let ck2 = gps.mapCellKey(pgx + ox2, pgz + oz2);
+            if (bCells.has(ck2)) {
+                let bList = bCells[ck2];
+                for bi in 0..bList.length() {
+                    let b = bList[bi];
+                    let x0 = cx + (b["x0"] - pl["x"]) * zoom;
+                    let x1 = cx + (b["x1"] - pl["x"]) * zoom;
+                    let y0 = cy + (b["z0"] - pl["z"]) * zoom;
+                    let y1 = cy + (b["z1"] - pl["z"]) * zoom;
+                    let bCol = (b["kind"] == 1) ? "#334155" : "#1e293b";
+                    drawCircleClippedRect(p, cx, cy, rClip, x0, y0, x1, y1, bCol, 0.95);
+                }
+            }
+        }
+    }
+
+    // Street-Network A* GPS Route Polyline (clamped cleanly to circle)
+    if (gpsObj["hasActiveGoal"]) {
+        let nodes = cityObj["roadNodes"];
+        let rNodes = gpsObj["routeNodes"];
+        let pts = [];
+        let p0 = clampPointToCircle(0.0, 0.0, rad - 4.0);
+        pts.push([cx + p0[0], cy + p0[1]]);
+        for ni in 0..rNodes.length() {
+            let nd = nodes[rNodes[ni]];
+            let cp = clampPointToCircle((nd["x"] - pl["x"]) * zoom, (nd["z"] - pl["z"]) * zoom, rad - 4.0);
+            pts.push([cx + cp[0], cy + cp[1]]);
+        }
+        let gcp = clampPointToCircle((gpsObj["activeGoalX"] - pl["x"]) * zoom, (gpsObj["activeGoalZ"] - pl["z"]) * zoom, rad - 6.0);
+        pts.push([cx + gcp[0], cy + gcp[1]]);
+        if (pts.length() >= 2) {
+            p.polyline(pts, 4.0, "#38bdf8", 0.55);
+            p.polyline(pts, 2.0, "#facc15", 0.95);
+        }
+    }
+
+    // Key Landmarks clamped onto radar edge
+    let lmList = cityObj["landmarkList"];
+    for li in 0..lmList.length() {
+        let lp = lmList[li];
+        let lk = lp["kind"];
+        if (lk != city.LM_SAFEHOUSE && lk != city.LM_SPRAY && lk != city.LM_AMMU && lk != city.LM_HOSPITAL && lk != city.LM_BANK && lk != city.LM_POLICE) {
+            continue;
+        }
+        let cpL = clampPointToCircle((lp["x"] - pl["x"]) * zoom, (lp["z"] - pl["z"]) * zoom, rad - 9.0);
+        p.circle_filled(cx + cpL[0], cy + cpL[1], 3.5, landmarkColor(lk), 0.95);
+    }
+
+    // Active Goal Pin (Custom GPS Waypoint "W" or Mission "M")
+    if (gpsObj["hasActiveGoal"]) {
+        let pinCp = clampPointToCircle((gpsObj["activeGoalX"] - pl["x"]) * zoom, (gpsObj["activeGoalZ"] - pl["z"]) * zoom, rad - 8.0);
+        let isWp = gpsObj["waypointActive"];
+        p.circle_filled(cx + pinCp[0], cy + pinCp[1], 6.0, isWp ? "#e879f9" : "#facc15", 1.0);
+        p.text(cx + pinCp[0] - 3.5, cy + pinCp[1] - 5.5, isWp ? "W" : "M", 10.0, "#090d16", 800, jhooth, 1.0);
+    }
+
+    // Active Police Blips
+    let offs = pol["officers"];
+    for oi in 0..offs.length() {
+        let off = offs[oi];
+        if (off["dead"]) { continue; }
+        let ox = (off["x"] - pl["x"]) * zoom;
+        let oz = (off["z"] - pl["z"]) * zoom;
+        if (ox * ox + oz * oz < (rad - 6.0) * (rad - 6.0)) {
+            p.circle_filled(cx + ox, cy + oz, 3.8, (oi % 2 == 0) ? "#3b82f6" : "#ef4444", 0.95);
+        }
+    }
+
+    // Outer Border & Player Directional Triangle
+    let borderCol = (pol["stars"] > 0) ? "#ef4444" : "#94a3b8";
+    p.circle_stroke(cx, cy, rad, 3.0, borderCol, 0.95);
+    let sy = math.sin(pl["yaw"]);
+    let cyv = math.cos(pl["yaw"]);
+    let ptsTri = [
+        [cx + sy * 8.0, cy + cyv * 8.0],
+        [cx - cyv * 5.0 - sy * 5.0, cy + sy * 5.0 - cyv * 5.0],
+        [cx + cyv * 5.0 - sy * 5.0, cy - sy * 5.0 - cyv * 5.0]
+    ];
+    p.polygon(ptsTri, "#f8fafc", 1.0);
+    p.text(cx - 5.0, cy - rad - 16.0, "N", 11.0, "#e2e8f0", 700, jhooth, 0.90);
+
+    // Live GPS Distance Countdown Badge
+    if (gpsObj["hasActiveGoal"]) {
+        let gpsDistM = math.max(0.0, gpsObj["routeDist"]);
+        let gpsDistStr = (gpsDistM >= 1000.0) ? (string(math.floor(gpsDistM / 100.0) / 10.0) + " km") : (string(math.floor(gpsDistM)) + " m");
+        p.rect_filled(cx - 52.0, cy - rad - 38.0, 104.0, 18.0, 4.0, "#090d16", 0.86);
+        p.rect_stroke(cx - 52.0, cy - rad - 38.0, 104.0, 18.0, 4.0, 1.0, "#38bdf8", 0.80);
+        p.text(cx - 46.0, cy - rad - 35.0, "GPS: " + gpsDistStr, 11.0, "#38bdf8", 700, jhooth, 1.0);
+    }
+}
+
+fn drawPlayHud(p, vw, vh, pl, car, pol, ms, cityObj, gpsObj, audioBank, promptMsg, toastMsg, f3On, fpsSmooth, todSec) {
+    // 1. Center Crosshair when on-foot with weapon
+    if (pl["inCarId"] < 0) {
+        let hx = vw * 0.5;
+        let hy = vh * 0.5;
+        let cCol = (pl["weaponIdx"] > 0) ? "#fde047" : "#f8fafc";
+        p.circle_stroke(hx, hy, 7.0, 1.5, cCol, 0.72);
+        p.circle_filled(hx, hy, 2.0, cCol, 0.95);
+    }
+
+    // 2. Top-Right Classic GTA Stats Cluster
+    let rx = vw - 224.0;
+    p.rect_filled(rx - 12.0, 14.0, 222.0, 118.0, 8.0, "#090d16", 0.68);
+    p.rect_stroke(rx - 12.0, 14.0, 222.0, 118.0, 8.0, 1.5, "#334155", 0.90);
+
+    let sp = combat.getWeaponSpec(pl["weaponIdx"]);
+    let ammoStr = (pl["weaponIdx"] == 0) ? "INF" : string(pl["ammo"][pl["weaponIdx"]]);
+    p.text(rx, 22.0, "$" + string(pl["cash"]), 22.0, "#4ade80", 800, jhooth, 1.0);
+    p.text(rx + 114.0, 26.0, sp["short"] + " [" + ammoStr + "]", 13.0, "#fde047", 700, jhooth, 1.0);
+
+    p.rect_filled(rx, 52.0, 200.0, 12.0, 3.0, "#450a0a", 0.9);
+    p.rect_filled(rx, 52.0, 200.0 * (pl["hp"] / 100.0), 12.0, 3.0, "#ef4444", 1.0);
+    p.text(rx + 6.0, 50.0, "HP " + string(math.floor(pl["hp"])), 10.0, "#ffffff", 700, jhooth, 1.0);
+
+    p.rect_filled(rx, 68.0, 200.0, 10.0, 3.0, "#172554", 0.9);
+    p.rect_filled(rx, 68.0, 200.0 * (pl["armor"] / 100.0), 10.0, 3.0, "#60a5fa", 1.0);
+
+    let stars = pol["stars"];
+    let blinkOff = (stars > 0 && !pol["seen"] && ((math.floor(todSec * 4.0) % 2) == 0));
+    for si in 0..5 {
+        let sx = rx + si * 36.0 + 16.0;
+        let active = (si < stars);
+        let col = active ? (blinkOff ? "#475569" : "#facc15") : "#1e293b";
+        let bdCol = active ? "#fef08a" : "#475569";
+        let stPts = [
+            [sx, 90.0],
+            [sx + 8.5, 100.0],
+            [sx + 5.0, 111.0],
+            [sx - 5.0, 111.0],
+            [sx - 8.5, 100.0]
+        ];
+        p.polygon(stPts, col, active ? 1.0 : 0.72);
+        p.polyline(stPts, 1.5, bdCol, active ? 1.0 : 0.65);
+    }
+    if (stars > 0) {
+        let statusS = pol["seen"] ? "NAKA BANDI!" : ("EVADING " + string(math.ceil(pol["evadeTimer"])) + "s");
+        p.text(rx, 116.0, statusS, 11.0, pol["seen"] ? "#f87171" : "#38bdf8", 700, jhooth, 1.0);
+    }
+
+    // 3. Bottom-Left Street-Graph GPS Minimap
+    drawRadarMinimap(p, vw, vh, pl, pol, ms, cityObj, gpsObj);
+
+    // 4. Bottom-Right Speedometer / District / Radio
+    let distName = city.getDistrictName(pl["x"], pl["z"]);
+    let brW = 248.0;
+    let brX = vw - brW - 18.0;
+    let brY = vh - 106.0;
+    p.rect_filled(brX, brY, brW, 88.0, 8.0, "#090d16", 0.72);
+    p.rect_stroke(brX, brY, brW, 88.0, 8.0, 1.5, "#334155", 0.90);
+    p.text(brX + 12.0, brY + 8.0, distName, 13.0, "#38bdf8", 700, jhooth, 1.0);
+
+    if (car != nalla) {
+        let kmh = math.floor(math.abs(car["speed"]) * 3.6);
+        let cSpec = vehicles.getVehicleSpec(car["type"]);
+        p.text(brX + 12.0, brY + 28.0, string(kmh) + " km/h", 24.0, "#f8fafc", 800, jhooth, 1.0);
+        p.text(brX + 12.0, brY + 56.0, cSpec["name"], 12.0, "#fbbf24", 700, jhooth, 1.0);
+        p.text(brX + 12.0, brY + 70.0, "[R] " + audio.getRadioName(audioBank["radioStation"]), 11.0, "#cbd5e1", 600, jhooth, 1.0);
+    } else {
+        p.text(brX + 12.0, brY + 32.0, "On Foot (V: Cam | Q: Wep | M: Map)", 12.0, "#e2e8f0", 700, jhooth, 1.0);
+        p.text(brX + 12.0, brY + 54.0, "[E] Steal/Enter Nearby Car", 12.0, "#fbbf24", 600, jhooth, 1.0);
+        p.text(brX + 12.0, brY + 70.0, "Story: " + string(ms["storyIdx"]) + "/6 | Stunts: " + string(pl["stuntsCount"]) + "/10", 11.0, "#94a3b8", 600, jhooth, 1.0);
+    }
+
+    // 5. Active Objective Strip Top-Left
+    if (ms["goalLabel"] != "") {
+        p.rect_filled(16.0, 14.0, math.min(440.0, vw * 0.48), 52.0, 6.0, "#090d16", 0.78);
+        p.rect_stroke(16.0, 14.0, math.min(440.0, vw * 0.48), 52.0, 6.0, 1.5, "#facc15", 0.90);
+        p.text(26.0, 20.0, ms["goalLabel"], 13.0, "#fef08a", 700, jhooth, 1.0);
+        p.text(26.0, 40.0, "Timer: " + string(math.max(0, math.ceil(ms["timer"]))) + "s", 12.0, "#cbd5e1", 600, jhooth, 1.0);
+    } else if (ms["storyIdx"] < 6) {
+        let spM = missions.getStoryPoint(cityObj, ms["storyIdx"]);
+        p.rect_filled(16.0, 14.0, 320.0, 36.0, 6.0, "#090d16", 0.65);
+        p.text(26.0, 23.0, "Next Story [M Beacon]: " + spM["title"], 12.0, "#fde047", 700, jhooth, 1.0);
+    }
+
+    // 6. Contextual Prompts, Busted Bar & Mission Banners
+    if (promptMsg != "") {
+        let pw = math.min(vw - 40.0, promptMsg.length() * 8.2 + 32.0);
+        p.rect_filled(vw * 0.5 - pw * 0.5, vh - 148.0, pw, 32.0, 6.0, "#0f172a", 0.88);
+        p.rect_stroke(vw * 0.5 - pw * 0.5, vh - 148.0, pw, 32.0, 6.0, 1.5, "#38bdf8", 1.0);
+        p.text(vw * 0.5 - pw * 0.5 + 14.0, vh - 139.0, promptMsg, 13.0, "#f8fafc", 700, jhooth, 1.0);
+    }
+
+    if (pl["bustedMeter"] > 0.05) {
+        p.rect_filled(vw * 0.5 - 120.0, vh * 0.34, 240.0, 24.0, 6.0, "#1e293b", 0.9);
+        p.rect_filled(vw * 0.5 - 120.0, vh * 0.34, 240.0 * pl["bustedMeter"], 24.0, 6.0, "#dc2626", 1.0);
+        p.text(vw * 0.5 - 52.0, vh * 0.34 + 4.0, "GETTING BUSTED!", 13.0, "#ffffff", 800, jhooth, 1.0);
+    }
+
+    if (ms["bannerTimer"] > 0.0) {
+        p.rect_filled(vw * 0.5 - 210.0, vh * 0.22, 420.0, 68.0, 8.0, "#090d16", 0.84);
+        p.rect_stroke(vw * 0.5 - 210.0, vh * 0.22, 420.0, 68.0, 8.0, 2.0, "#facc15", 1.0);
+        p.text(vw * 0.5 - 190.0, vh * 0.22 + 12.0, ms["banner"], 20.0, "#fde047", 800, jhooth, 1.0);
+        p.text(vw * 0.5 - 190.0, vh * 0.22 + 40.0, ms["bannerSub"], 13.0, "#f8fafc", 600, jhooth, 1.0);
+    }
+
+    if (toastMsg != "") {
+        let tw = math.min(vw - 40.0, toastMsg.length() * 8.0 + 30.0);
+        p.rect_filled(vw * 0.5 - tw * 0.5, 76.0, tw, 28.0, 5.0, "#090d16", 0.82);
+        p.text(vw * 0.5 - tw * 0.5 + 14.0, 82.0, toastMsg, 13.0, "#f8fafc", 700, jhooth, 1.0);
+    }
+
+    if (f3On) {
+        p.rect_filled(16.0, 74.0, 260.0, 62.0, 5.0, "#020617", 0.72);
+        p.text(24.0, 80.0, "FPS: " + string(math.floor(fpsSmooth)) + " | Dist: " + distName, 12.0, "#4ade80", 700, sach, 1.0);
+        p.text(24.0, 98.0, "XYZ: " + string(math.floor(pl["x"])) + ", " + string(math.floor(pl["y"])) + ", " + string(math.floor(pl["z"])), 12.0, "#e2e8f0", 600, sach, 1.0);
+        p.text(24.0, 114.0, "Heat: " + string(math.floor(pol["heat"])) + " | Cops: " + string(pol["officers"].length()), 12.0, "#cbd5e1", 600, sach, 1.0);
+    }
+}
+
+fn drawOverlayScreen(p, vw, vh, screen, pl, ms, cfg, cityObj, gpsObj, activeShop, mx, my, click) {
+    if (screen == "wasted" || screen == "busted") {
+        p.rect_filled(-12.0, -12.0, vw + 24.0, vh + 24.0, 0.0, (screen == "wasted") ? "#450a0a" : "#172554", 0.68);
+        p.rect_filled(vw * 0.5 - 190.0, vh * 0.5 - 52.0, 380.0, 96.0, 10.0, "#090d16", 0.90);
+        let ttl = (screen == "wasted") ? "WASTED!" : "BUSTED BY MUMBAI POLICE!";
+        let sub = (screen == "wasted") ? "KEM Hospital Patch-up (-$100)" : "Police Station Bail (-$150, Weapons Seized)";
+        p.text(vw * 0.5 - 155.0, vh * 0.5 - 30.0, ttl, 24.0, (screen == "wasted") ? "#f87171" : "#60a5fa", 800, jhooth, 1.0);
+        p.text(vw * 0.5 - 155.0, vh * 0.5 + 8.0, sub, 13.0, "#cbd5e1", 600, jhooth, 1.0);
+        return {};
+    }
+
+    p.rect_filled(-12.0, -12.0, vw + 24.0, vh + 24.0, 0.0, "#020617", (screen == "title") ? 0.45 : 0.78);
+    let act = {};
+    let bw = 240.0;
+    let bh = 42.0;
+    let bx = vw * 0.5 - bw * 0.5;
+
+    if (screen == "title") {
+        p.text(vw * 0.5 - 152.0, vh * 0.16, "MEME CITY: MUMBAI", 32.0, "#facc15", 800, jhooth, 1.0);
+        p.text(vw * 0.5 - 175.0, vh * 0.16 + 42.0, "Open-World Car Action • Naka Bandi • Indian Meme Missions", 13.0, "#e2e8f0", 600, jhooth, 1.0);
+        let labels = ["Start / Play Mumbai", "Load / Save Slots", "Options & FPS", "Fullscreen (F11)"];
+        for i in 0..4 {
+            let by = vh * 0.36 + i * 54.0;
+            let hov = hitRect(mx, my, bx, by, bw, bh);
+            drawBtn(p, bx, by, bw, bh, labels[i], hov, i == 0);
+            if (click && hov) { act["btn"] = i; }
+        }
+    } else if (screen == "pause") {
+        p.text(vw * 0.5 - 88.0, vh * 0.18, "GAME PAUSED", 26.0, "#f8fafc", 800, jhooth, 1.0);
+        let labelsP = ["Resume Driving", "Mumbai City Map", "Save Progress (Slot 1)", "Options", "Quit to Title"];
+        for i in 0..5 {
+            let by = vh * 0.30 + i * 50.0;
+            let hov = hitRect(mx, my, bx, by, bw, bh);
+            drawBtn(p, bx, by, bw, bh, labelsP[i], hov, i == 0);
+            if (click && hov) { act["btn"] = i; }
+        }
+    } else if (screen == "map") {
+        let minX = cityObj["minX"];
+        let maxX = cityObj["maxX"];
+        let minZ = cityObj["minZ"];
+        let maxZ = cityObj["maxZ"];
+        let spanX = math.max(1.0, maxX - minX);
+        let spanZ = math.max(1.0, maxZ - minZ);
+        let mapW = math.min(vw - 80.0, (vh - 125.0) * 1.65);
+        let mapH = math.min(vh - 125.0, mapW / 1.65);
+        let mx0 = vw * 0.5 - mapW * 0.5;
+        let my0 = 54.0;
+        let sc = math.min((mapW - 24.0) / spanX, (mapH - 24.0) / spanZ);
+        let drawX0 = mx0 + (mapW - spanX * sc) * 0.5;
+        let drawY0 = my0 + (mapH - spanZ * sc) * 0.5;
+        let toMapX = (wx) => drawX0 + (wx - minX) * sc;
+        let toMapY = (wz) => drawY0 + (wz - minZ) * sc;
+
+        p.rect_filled(mx0, my0, mapW, mapH, 8.0, "#0f172a", 0.96);
+        p.rect_stroke(mx0, my0, mapW, mapH, 8.0, 2.0, "#facc15", 1.0);
+
+        // Render all MCW1 Water Rects
+        let wrs = cityObj["waterRects"];
+        for wi in 0..wrs.length() {
+            let wr = wrs[wi];
+            let x0 = toMapX(wr["minX"]);
+            let y0 = toMapY(wr["minZ"]);
+            let rw = math.max(2.0, (wr["maxX"] - wr["minX"]) * sc);
+            let rh = math.max(2.0, (wr["maxZ"] - wr["minZ"]) * sc);
+            p.rect_filled(x0, y0, rw, rh, 2.0, "#1d4ed8", 0.65);
+        }
+
+        // Render all MCW1 Road Rects
+        let rRects = cityObj["roadRects"];
+        for ri in 0..rRects.length() {
+            let rr = rRects[ri];
+            let x0 = toMapX(rr["minX"]);
+            let y0 = toMapY(rr["minZ"]);
+            let rw = math.max(2.0, (rr["maxX"] - rr["minX"]) * sc);
+            let rh = math.max(2.0, (rr["maxZ"] - rr["minZ"]) * sc);
+            p.rect_filled(x0, y0, rw, rh, 0.0, (rr["hw"] >= 7.5) ? "#64748b" : "#475569", 0.92);
+        }
+
+        // Render all MCW1 Building Footprints
+        let bldgs = cityObj["buildings"];
+        for bi in 0..bldgs.length() {
+            let b = bldgs[bi];
+            let x0 = toMapX(b["x0"]);
+            let y0 = toMapY(b["z0"]);
+            let bwF = math.max(1.5, (b["x1"] - b["x0"]) * sc);
+            let bhF = math.max(1.5, (b["z1"] - b["z0"]) * sc);
+            let bCol = (b["kind"] == 1) ? "#334155" : ((b["kind"] == 3) ? "#475569" : "#1e293b");
+            p.rect_filled(x0, y0, bwF, bhF, 0.0, bCol, 0.94);
+        }
+
+        // Render A* GPS Shortest-Path Route
+        if (gpsObj["hasActiveGoal"]) {
+            let nodes = cityObj["roadNodes"];
+            let rNodes = gpsObj["routeNodes"];
+            let pts = [[toMapX(pl["x"]), toMapY(pl["z"])]];
+            for ni in 0..rNodes.length() {
+                let nd = nodes[rNodes[ni]];
+                pts.push([toMapX(nd["x"]), toMapY(nd["z"])]);
+            }
+            pts.push([toMapX(gpsObj["activeGoalX"]), toMapY(gpsObj["activeGoalZ"])]);
+            if (pts.length() >= 2) {
+                p.polyline(pts, 4.5, "#38bdf8", 0.55);
+                p.polyline(pts, 2.2, "#facc15", 0.96);
+            }
+        }
+
+        // Render all 21 Landmarks
+        let lmList = cityObj["landmarkList"];
+        for li in 0..lmList.length() {
+            let l = lmList[li];
+            let lx = toMapX(l["x"]);
+            let ly = toMapY(l["z"]);
+            let lCol = landmarkColor(l["kind"]);
+            p.circle_filled(lx, ly, 4.5, lCol, 1.0);
+            if (l["kind"] == city.LM_SAFEHOUSE || l["kind"] == city.LM_BANK || l["kind"] == city.LM_STADIUM || l["kind"] == city.LM_HOSPITAL || l["kind"] == city.LM_SPRAY) {
+                p.text(lx + 6.0, ly - 5.0, l["name"], 10.0, "#e2e8f0", 700, jhooth, 0.92);
+            }
+        }
+
+        if (ms["storyIdx"] < 6) {
+            let sp = missions.getStoryPoint(cityObj, ms["storyIdx"]);
+            let spX = toMapX(sp["x"]);
+            let spY = toMapY(sp["z"]);
+            p.circle_filled(spX, spY, 7.0, "#facc15", 1.0);
+            p.text(spX + 9.0, spY - 6.0, "M: " + sp["title"], 12.0, "#fde047", 800, jhooth, 1.0);
+        }
+
+        if (gpsObj["waypointActive"]) {
+            let wxP = toMapX(gpsObj["waypointX"]);
+            let wyP = toMapY(gpsObj["waypointZ"]);
+            p.circle_stroke(wxP, wyP, 9.0, 2.0, "#38bdf8", 1.0);
+            p.circle_filled(wxP, wyP, 5.5, "#e879f9", 1.0);
+            p.text(wxP + 10.0, wyP - 6.0, "GPS: " + gpsObj["waypointLabel"], 11.0, "#f0abfc", 800, jhooth, 1.0);
+        }
+
+        p.circle_filled(toMapX(pl["x"]), toMapY(pl["z"]), 6.0, "#4ade80", 1.0);
+        p.circle_stroke(toMapX(pl["x"]), toMapY(pl["z"]), 8.0, 1.5, "#ffffff", 0.9);
+
+        // Header + Live GPS Distance + Clear Pin button + Footer Hint
+        p.text(mx0, 20.0, "MUMBAI CITY GPS MAP [M / Tab / Esc]", 18.0, "#facc15", 800, jhooth, 1.0);
+        if (gpsObj["hasActiveGoal"]) {
+            let dStr = formatGpsDist(gpsObj["routeDist"]);
+            p.text(mx0 + 360.0, 23.0, "GPS Route: " + dStr, 14.0, "#38bdf8", 700, jhooth, 1.0);
+        }
+
+        let clrX = mx0 + mapW - 108.0;
+        let clrY = my0 - 34.0;
+        if (gpsObj["waypointActive"]) {
+            let hovClr = hitRect(mx, my, clrX, clrY, 108.0, 26.0);
+            p.rect_filled(clrX, clrY, 108.0, 26.0, 5.0, hovClr ? "#dc2626" : "#7f1d1d", 0.92);
+            p.rect_stroke(clrX, clrY, 108.0, 26.0, 5.0, 1.5, "#fca5a5", 1.0);
+            p.text(clrX + 16.0, clrY + 6.0, "Clear Pin", 12.0, "#ffffff", 700, jhooth, 1.0);
+            if (click && hovClr) {
+                act["clearWaypoint"] = sach;
+            }
+        }
+
+        p.text(vw * 0.5 - 190.0, my0 + mapH + 12.0, "Click anywhere inside map to set GPS Waypoint  •  [M/Tab] Close", 12.0, "#cbd5e1", 600, jhooth, 1.0);
+
+        // Interactive Interior Click -> Drop GPS Waypoint (margin/corner clicks ignored cleanly!)
+        if (click && !act.has("clearWaypoint")) {
+            if (mx >= mx0 && mx <= mx0 + mapW && my >= my0 && my <= my0 + mapH) {
+                let wx = math.clamp(minX + (mx - drawX0) / sc, minX, maxX);
+                let wz = math.clamp(minZ + (my - drawY0) / sc, minZ, maxZ);
+                let wpLabel = "Custom Pin";
+                let bestD2 = 18.0 * 18.0;
+                for li2 in 0..lmList.length() {
+                    let lm2 = lmList[li2];
+                    let dx2 = wx - lm2["x"];
+                    let dz2 = wz - lm2["z"];
+                    let d2 = dx2 * dx2 + dz2 * dz2;
+                    if (d2 < bestD2) {
+                        bestD2 = d2;
+                        wx = lm2["x"];
+                        wz = lm2["z"];
+                        wpLabel = lm2["name"];
+                    }
+                }
+                act["setWaypoint"] = sach;
+                act["wx"] = wx;
+                act["wz"] = wz;
+                act["label"] = wpLabel;
+            }
+        }
+    } else if (screen == "settings") {
+        p.text(vw * 0.5 - 95.0, vh * 0.14, "MEME CITY OPTIONS", 24.0, "#facc15", 800, jhooth, 1.0);
+        let winLabels = ["854x480", "1040x720", "1280x720", "1600x900"];
+        let fpsLbl = (cfg["maxFps"] == 0) ? "VSync/Max" : string(cfg["maxFps"]);
+        let opts = [
+            "Render Dist: " + string(cfg["renderDist"]) + " Blocks",
+            "Max FPS: " + fpsLbl,
+            "Audio SFX: " + (cfg["muted"] ? "OFF" : "ON"),
+            "Car Radio: " + (cfg["musicOn"] ? "ON" : "OFF"),
+            "Window: " + winLabels[cfg["winPreset"]],
+            "FOV: " + string(math.floor(cfg["fov"])) + " deg",
+            "Debug F3: " + (cfg["showF3"] ? "ON" : "OFF"),
+            "Done"
+        ];
+        for i in 0..opts.length() {
+            let col = i % 2;
+            let row = math.floor(i / 2);
+            let ox = (i == 7) ? bx : (vw * 0.5 - 245.0 + col * 255.0);
+            let oy = (i == 7) ? (vh * 0.30 + 4 * 50.0 + 8.0) : (vh * 0.30 + row * 50.0);
+            let ow = (i == 7) ? bw : 235.0;
+            let hov = hitRect(mx, my, ox, oy, ow, bh);
+            drawBtn(p, ox, oy, ow, bh, opts[i], hov, i == 7);
+            if (click && hov) { act["opt"] = i; }
+        }
+    } else if (screen == "saves") {
+        p.text(vw * 0.5 - 105.0, vh * 0.16, "MUMBAI SAVE SLOTS", 24.0, "#facc15", 800, jhooth, 1.0);
+        for s in 1..4 {
+            let sy = vh * 0.30 + (s - 1) * 56.0;
+            let hovL = hitRect(mx, my, vw * 0.5 - 190.0, sy, 230.0, bh);
+            let hovS = hitRect(mx, my, vw * 0.5 + 52.0, sy, 138.0, bh);
+            drawBtn(p, vw * 0.5 - 190.0, sy, 230.0, bh, "Load Slot " + string(s), hovL, jhooth);
+            drawBtn(p, vw * 0.5 + 52.0, sy, 138.0, bh, "Save Here", hovS, sach);
+            if (click && hovL) { act["loadSlot"] = s; }
+            if (click && hovS) { act["saveSlot"] = s; }
+        }
+        let backY = vh * 0.30 + 184.0;
+        let hovB = hitRect(mx, my, bx, backY, bw, bh);
+        drawBtn(p, bx, backY, bw, bh, "Back", hovB, jhooth);
+        if (click && hovB) { act["back"] = sach; }
+    } else if (screen == "shop") {
+        p.text(vw * 0.5 - 135.0, vh * 0.14, "LAMINGTON ASLA & GARAGE ($" + string(pl["cash"]) + ")", 22.0, "#facc15", 800, jhooth, 1.0);
+        let shopItems = [
+            "Body Armor Vest ($200)",
+            "Micro SMG + 60 Ammo ($450)",
+            "Pump Shotgun + 16 Ammo ($700)",
+            "Frag Grenades x4 ($350)",
+            "Spawn Baburao GT Sports (Garage)",
+            "Close Shop"
+        ];
+        for i in 0..shopItems.length() {
+            let sy = vh * 0.27 + i * 48.0;
+            let hov = hitRect(mx, my, vw * 0.5 - 150.0, sy, 300.0, 40.0);
+            drawBtn(p, vw * 0.5 - 150.0, sy, 300.0, 40.0, shopItems[i], hov, i == 5);
+            if (click && hov) { act["shop"] = i; }
+        }
+    }
+
+    return act;
+}

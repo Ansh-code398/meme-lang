@@ -1,0 +1,628 @@
+// apps/memecity/src/vehicles.meme
+// Fast Arcade Vehicle Physics, +35% Nitro, Substepped Collision, Continuous rotX/rotZ, 20 Blender Models & Road-Graph Traffic
+
+import "math";
+import "./city.meme" as city;
+
+let VTYPE_SEDAN = 0;
+let VTYPE_SPORTS = 1;
+let VTYPE_SUPERCAR = 2;
+let VTYPE_MUSCLE = 3;
+let VTYPE_TAXI = 4;
+let VTYPE_PICKUP = 5;     // SUV / Jeep / Tractor Utility
+let VTYPE_SEMI = 6;       // Nhava Freighter Truck
+let VTYPE_POLICE = 7;     // Mumbai Police Patrol
+let VTYPE_SWAT = 8;       // NSG Force Van
+let VTYPE_AMBULANCE = 9;  // KEM Ambulance
+
+fn getVehicleSpec(vType) {
+    if (vType == 1) { return {"name": "Juhu GT Sports",       "maxSpeed": 78.0, "accel": 26.0, "brake": 46.0, "turnRate": 2.45, "grip": 9.8,  "driftGrip": 2.4, "mass": 1.35, "rad": 1.50, "maxHp": 125.0, "isCop": jhooth, "isTaxi": jhooth}; }
+    if (vType == 2) { return {"name": "Sea Link Supercar",    "maxSpeed": 92.0, "accel": 28.0, "brake": 52.0, "turnRate": 2.60, "grip": 10.6, "driftGrip": 2.6, "mass": 1.25, "rad": 1.50, "maxHp": 115.0, "isCop": jhooth, "isTaxi": jhooth}; }
+    if (vType == 3) { return {"name": "Pali V8 Muscle",       "maxSpeed": 72.0, "accel": 25.0, "brake": 42.0, "turnRate": 2.35, "grip": 7.8,  "driftGrip": 1.8, "mass": 1.60, "rad": 1.52, "maxHp": 145.0, "isCop": jhooth, "isTaxi": jhooth}; }
+    if (vType == 4) { return {"name": "Kaali-Peeli Cab",      "maxSpeed": 54.0, "accel": 21.0, "brake": 36.0, "turnRate": 2.25, "grip": 8.8,  "driftGrip": 2.2, "mass": 1.45, "rad": 1.48, "maxHp": 125.0, "isCop": jhooth, "isTaxi": sach}; }
+    if (vType == 5) { return {"name": "Mumbai Safari Jeep",   "maxSpeed": 52.0, "accel": 20.0, "brake": 35.0, "turnRate": 2.15, "grip": 8.6,  "driftGrip": 2.3, "mass": 1.85, "rad": 1.75, "maxHp": 165.0, "isCop": jhooth, "isTaxi": sach}; }
+    if (vType == 6) { return {"name": "Nhava Freighter",      "maxSpeed": 42.0, "accel": 14.0, "brake": 28.0, "turnRate": 1.55, "grip": 8.0,  "driftGrip": 2.8, "mass": 3.80, "rad": 2.40, "maxHp": 280.0, "isCop": jhooth, "isTaxi": jhooth}; }
+    if (vType == 7) { return {"name": "Mumbai Police Patrol", "maxSpeed": 80.0, "accel": 26.5, "brake": 48.0, "turnRate": 2.55, "grip": 9.8,  "driftGrip": 2.4, "mass": 1.70, "rad": 1.52, "maxHp": 165.0, "isCop": sach,   "isTaxi": jhooth}; }
+    if (vType == 8) { return {"name": "NSG Force Van",        "maxSpeed": 62.0, "accel": 20.0, "brake": 36.0, "turnRate": 1.95, "grip": 8.8,  "driftGrip": 2.8, "mass": 3.10, "rad": 1.80, "maxHp": 300.0, "isCop": sach,   "isTaxi": jhooth}; }
+    if (vType == 9) { return {"name": "KEM Ambulance",        "maxSpeed": 58.0, "accel": 19.5, "brake": 34.0, "turnRate": 2.05, "grip": 8.6,  "driftGrip": 2.4, "mass": 2.40, "rad": 1.78, "maxHp": 210.0, "isCop": jhooth, "isTaxi": jhooth}; }
+    return {"name": "Mumbai Sedan", "maxSpeed": 55.0, "accel": 22.0, "brake": 36.0, "turnRate": 2.25, "grip": 9.0, "driftGrip": 2.3, "mass": 1.40, "rad": 1.48, "maxHp": 120.0, "isCop": jhooth, "isTaxi": jhooth};
+}
+
+fn modelIdxForVType(vType, seed) {
+    if (vType == VTYPE_SPORTS) { return 3 + (seed % 2); }          // car_d, car_e
+    if (vType == VTYPE_SUPERCAR) { return 5; }                     // car_f
+    if (vType == VTYPE_MUSCLE) { return 7 + (seed % 2); }          // car_h, car_i
+    if (vType == VTYPE_TAXI) { return 9; }                         // car_j
+    if (vType == VTYPE_PICKUP) { return 11 + (seed % 4); }         // jeep_b..jeep_e
+    if (vType == VTYPE_SEMI) { return 17; }                        // truck
+    if (vType == VTYPE_POLICE) { return 6; }                       // car_g
+    if (vType == VTYPE_SWAT) { return 10; }                        // jeep_a
+    if (vType == VTYPE_AMBULANCE) { return 15 + (seed % 2); }      // jeep_f, jeep_g
+    return seed % 3;                                               // car_a..car_c
+}
+
+fn vTypeForSpawn(modelIdx, flags) {
+    if (flags == 1) { return (modelIdx >= 10 && modelIdx <= 14) ? VTYPE_SWAT : VTYPE_POLICE; }
+    if (flags == 2) { return VTYPE_AMBULANCE; }
+    if (flags == 3) { return (modelIdx == 5) ? VTYPE_SUPERCAR : VTYPE_SPORTS; }
+    if (modelIdx == 17 || modelIdx == 19) { return VTYPE_SEMI; }
+    if (modelIdx >= 10 && modelIdx <= 18) { return VTYPE_PICKUP; }
+    if (modelIdx == 9) { return VTYPE_TAXI; }
+    if (modelIdx == 7 || modelIdx == 8) { return VTYPE_MUSCLE; }
+    return VTYPE_SEDAN;
+}
+
+fn modelRadius(modelIdx, baseRad) {
+    if (modelIdx == 17 || modelIdx == 19) { return 2.45; }
+    if (modelIdx == 10) { return 2.25; }
+    if (modelIdx >= 11 && modelIdx <= 16) { return 1.75; }
+    if (modelIdx == 18) { return 1.80; }
+    return baseRad;
+}
+
+fn roofHeightForModel(modelIdx) {
+    if (modelIdx >= 10) { return 2.12; }
+    return 1.46;
+}
+
+fn spawnVehicleEx(id, vType, modelIdx, x, y, z, yaw, driverMode, parkedIdx) {
+    let sp = getVehicleSpec(vType);
+    return {
+        "id": id,
+        "type": vType,
+        "modelIdx": math.clamp(modelIdx, 0, 19),
+        "parkedIdx": parkedIdx,
+        "x": x, "y": y, "z": z,
+        "vx": 0.0, "vz": 0.0,
+        "vy": 0.0,
+        "yaw": yaw,
+        "steerCur": 0.0,
+        "rotX": 0.0,
+        "rotZ": 0.0,
+        "speed": 0.0,
+        "latVel": 0.0,
+        "hp": sp["maxHp"],
+        "maxHp": sp["maxHp"],
+        "driver": driverMode,
+        "siren": jhooth,
+        "flatTires": jhooth,
+        "drifting": jhooth,
+        "exploded": jhooth,
+        "smokeCd": 0.0,
+        "aiCd": 0.5,
+        "navNode": -1,
+        "prevNavNode": -1,
+        "stuntAir": 0.0,
+        "stuntStartX": x,
+        "stuntStartZ": z,
+        "inRampId": -1
+    };
+}
+
+fn spawnVehicle(id, vType, x, z, yaw, driverMode) {
+    return spawnVehicleEx(id, vType, modelIdxForVType(vType, id), x, 0.12, z, yaw, driverMode, -1);
+}
+
+fn findSpawnRoadSpot(cityObj, seedInt, centerX, centerZ, minR, maxR) {
+    let nodes = cityObj["roadNodes"];
+    if (nodes.length() <= 0) {
+        return {"x": centerX, "y": 0.11, "z": centerZ, "yaw": 0.0, "nodeIdx": -1};
+    }
+    let minR2 = minR * minR;
+    let maxR2 = maxR * maxR;
+    let cands = [];
+    for i in 0..nodes.length() {
+        let n = nodes[i];
+        let dx = n["x"] - centerX;
+        let dz = n["z"] - centerZ;
+        let d2 = dx * dx + dz * dz;
+        if (d2 >= minR2 && d2 <= maxR2) {
+            cands.push(i);
+        }
+    }
+    let chosenIdx = -1;
+    if (cands.length() > 0) {
+        let pick = math.abs(seedInt) % cands.length();
+        chosenIdx = cands[pick];
+    } else {
+        let bestD2 = 999999999.0;
+        for j in 0..nodes.length() {
+            let n2 = nodes[j];
+            let dx2 = n2["x"] - centerX;
+            let dz2 = n2["z"] - centerZ;
+            let d2b = dx2 * dx2 + dz2 * dz2;
+            if (d2b >= minR2 * 0.5 && d2b < bestD2) {
+                bestD2 = d2b;
+                chosenIdx = j;
+            }
+        }
+        if (chosenIdx < 0) { chosenIdx = math.abs(seedInt) % nodes.length(); }
+    }
+
+    let nd = nodes[chosenIdx];
+    let yaw = 0.0;
+    if (nd["adj"].length() > 0) {
+        let nb = nodes[nd["adj"][0]["to"]];
+        yaw = math.atan2(nb["x"] - nd["x"], nb["z"] - nd["z"]);
+    }
+    return {"x": nd["x"], "y": nd["y"], "z": nd["z"], "yaw": yaw, "nodeIdx": chosenIdx};
+}
+
+fn reclaimFarthestParkedCar(vehMgr, cityObj, px, pz) {
+    let cars = vehMgr["cars"];
+    let spawns = cityObj["parkedSpawns"];
+    let bestIdx = -1;
+    let bestD2 = -1.0;
+    for i in 0..cars.length() {
+        let c = cars[i];
+        if (c["parkedIdx"] >= 0 && c["driver"] == "none") {
+            let dx = c["x"] - px;
+            let dz = c["z"] - pz;
+            let d2 = dx * dx + dz * dz;
+            if (d2 > bestD2) {
+                bestD2 = d2;
+                bestIdx = i;
+            }
+        }
+    }
+    if (bestIdx >= 0) {
+        let rem = cars[bestIdx];
+        if (rem["parkedIdx"] >= 0 && rem["parkedIdx"] < spawns.length()) {
+            spawns[rem["parkedIdx"]]["activeId"] = -1;
+        }
+        let lastIdx = cars.length() - 1;
+        if (bestIdx < lastIdx) {
+            cars[bestIdx] = cars[lastIdx];
+        }
+        cars.pop();
+        return sach;
+    }
+    return jhooth;
+}
+
+fn streamParkedSpawns(vehMgr, cityObj, px, pz) {
+    let cars = vehMgr["cars"];
+    let spawns = cityObj["parkedSpawns"];
+    let maxR2 = 160.0 * 160.0;
+    let parkedCnt = 0;
+    for ci in 0..cars.length() {
+        let c0 = cars[ci];
+        if (c0["parkedIdx"] >= 0 && c0["driver"] == "none") {
+            parkedCnt = parkedCnt + 1;
+        }
+    }
+    for si in 0..spawns.length() {
+        if (parkedCnt >= 18 || cars.length() >= 22) { break; }
+        let ps = spawns[si];
+        if (ps["activeId"] >= 0) { continue; }
+        let dx = ps["x"] - px;
+        let dz = ps["z"] - pz;
+        if (dx * dx + dz * dz <= maxR2) {
+            let id = vehMgr["nextId"];
+            vehMgr["nextId"] = id + 1;
+            let vt = vTypeForSpawn(ps["modelIdx"], ps["flags"]);
+            let c = spawnVehicleEx(id, vt, ps["modelIdx"], ps["x"], ps["y"], ps["z"], ps["yaw"], "none", si);
+            ps["activeId"] = id;
+            cars.push(c);
+            parkedCnt = parkedCnt + 1;
+        }
+    }
+}
+
+fn createInitialVehicles(cityObj) {
+    let cars = [];
+    let lm = cityObj["landmarks"];
+    let shX = lm.has("safehouse") ? lm["safehouse"]["x"] : -85.84;
+    let shZ = lm.has("safehouse") ? lm["safehouse"]["z"] : 95.94;
+    let gHero = city.getGroundHeightAndSlope(cityObj, shX, shZ - 3.6, 0.12);
+    // Guaranteed fast Sports car parked right outside Baburao Safehouse (< 4.0m)
+    let heroCar = spawnVehicleEx(1, VTYPE_SPORTS, 4, shX, gHero["y"], shZ - 3.6, 3.14159, "none", -1);
+    cars.push(heroCar);
+
+    let vehMgr = {"cars": cars, "nextId": 2};
+    streamParkedSpawns(vehMgr, cityObj, shX, shZ);
+
+    let nodes = cityObj["roadNodes"];
+    let nLen = nodes.length();
+    for i in 0..10 {
+        if (vehMgr["cars"].length() >= 36) { break; }
+        let id = vehMgr["nextId"];
+        vehMgr["nextId"] = id + 1;
+        let sp = findSpawnRoadSpot(cityObj, i * 97 + 19, shX, shZ, 65.0, 220.0);
+        let vt = i % 6;
+        if (i == 7) { vt = VTYPE_SEMI; }
+        if (i == 9) { vt = VTYPE_AMBULANCE; }
+        let c = spawnVehicleEx(id, vt, modelIdxForVType(vt, id), sp["x"], sp["y"], sp["z"], sp["yaw"], "npc", -1);
+        c["navNode"] = sp["nodeIdx"];
+        c["speed"] = 14.0;
+        c["vx"] = math.sin(sp["yaw"]) * 14.0;
+        c["vz"] = math.cos(sp["yaw"]) * 14.0;
+        vehMgr["cars"].push(c);
+    }
+    return vehMgr;
+}
+
+fn maintainTraffic(vehMgr, cityObj, px, pz) {
+    let cars = vehMgr["cars"];
+    let spawns = cityObj["parkedSpawns"];
+    let npcCount = 0;
+    let keep = [];
+    for i in 0..cars.length() {
+        let c = cars[i];
+        let d2 = (c["x"] - px) * (c["x"] - px) + (c["z"] - pz) * (c["z"] - pz);
+        if (c["driver"] == "npc" && d2 > 340.0 * 340.0) { continue; }
+        if (c["exploded"] && d2 > 180.0 * 180.0) {
+            if (c["parkedIdx"] >= 0 && c["parkedIdx"] < spawns.length()) {
+                spawns[c["parkedIdx"]]["activeId"] = -1;
+            }
+            continue;
+        }
+        if (c["parkedIdx"] >= 0 && c["driver"] == "none" && d2 > 260.0 * 260.0) {
+            if (c["parkedIdx"] < spawns.length()) {
+                spawns[c["parkedIdx"]]["activeId"] = -1;
+            }
+            continue;
+        }
+        if (c["driver"] == "npc") { npcCount = npcCount + 1; }
+        keep.push(c);
+    }
+    vehMgr["cars"] = keep;
+    cars = vehMgr["cars"];
+
+    streamParkedSpawns(vehMgr, cityObj, px, pz);
+
+    let safety = 0;
+    while (npcCount < 10 && cars.length() < 36 && safety < 6) {
+        safety = safety + 1;
+        let id = vehMgr["nextId"];
+        vehMgr["nextId"] = id + 1;
+        let spot = findSpawnRoadSpot(cityObj, id * 131 + math.floor(px), px, pz, 95.0, 230.0);
+        let vt = id % 6;
+        if (id % 11 == 0) { vt = VTYPE_SEMI; }
+        let nc = spawnVehicleEx(id, vt, modelIdxForVType(vt, id), spot["x"], spot["y"], spot["z"], spot["yaw"], "npc", -1);
+        nc["navNode"] = spot["nodeIdx"];
+        nc["speed"] = 14.5;
+        nc["vx"] = math.sin(spot["yaw"]) * 14.5;
+        nc["vz"] = math.cos(spot["yaw"]) * 14.5;
+        cars.push(nc);
+        npcCount = npcCount + 1;
+    }
+}
+
+fn stepSingleVehicle(car, cityObj, steerIn, gasIn, brakeIn, handbrakeIn, boostIn, dt, fxEvents) {
+    if (car["exploded"]) {
+        let dampE = math.exp(-3.5 * dt);
+        car["vx"] = car["vx"] * dampE;
+        car["vz"] = car["vz"] * dampE;
+        car["speed"] = car["speed"] * dampE;
+        car["x"] = car["x"] + car["vx"] * dt;
+        car["z"] = car["z"] + car["vz"] * dt;
+        car["vy"] = car["vy"] - 22.0 * dt;
+        let gExpl = city.getGroundHeightAndSlope(cityObj, car["x"], car["z"], car["y"]);
+        if (car["y"] > gExpl["y"] || car["vy"] > 0.0) {
+            car["y"] = math.max(gExpl["y"], car["y"] + car["vy"] * dt);
+            if (car["y"] <= gExpl["y"]) { car["vy"] = 0.0; }
+        }
+        car["rotX"] = car["rotX"] * dampE;
+        car["rotZ"] = car["rotZ"] * dampE;
+        return {"stuntDist": 0.0, "landed": jhooth};
+    }
+
+    let sp = getVehicleSpec(car["type"]);
+    let effRad = modelRadius(car["modelIdx"], sp["rad"]);
+    let flatMul = car["flatTires"] ? 0.56 : 1.0;
+    let nitroMul = boostIn ? 1.35 : 1.0;
+    let maxSpd = sp["maxSpeed"] * flatMul * nitroMul;
+    let accel = sp["accel"] * (boostIn ? 1.35 : 1.0);
+
+    // Project current world velocity onto car axes
+    let fwdX = math.sin(car["yaw"]);
+    let fwdZ = math.cos(car["yaw"]);
+    let rgtX = -fwdZ;
+    let rgtZ = fwdX;
+    let vFwd = car["vx"] * fwdX + car["vz"] * fwdZ;
+    let vSide = car["vx"] * rgtX + car["vz"] * rgtZ;
+
+    // Progressive steering curve with high-speed stability
+    let targetSteer = steerIn;
+    let slew = (math.abs(targetSteer) > 0.05) ? 7.2 : 10.0;
+    car["steerCur"] = car["steerCur"] + (targetSteer - car["steerCur"]) * math.min(1.0, dt * slew);
+
+    let absSpd = math.abs(vFwd);
+    let lowFactor = math.clamp(absSpd / 5.5, 0.0, 1.0);
+    let highStabilize = 1.0 - math.clamp((absSpd - 28.0) / 95.0, 0.0, 0.42);
+    let dirSign = (vFwd >= -0.3) ? 1.0 : -1.0;
+    let steerWobble = car["flatTires"] ? (math.sin(car["x"] * 0.45) * 0.25) : 0.0;
+    let effTurn = (car["steerCur"] + steerWobble) * sp["turnRate"] * lowFactor * highStabilize * dirSign * (handbrakeIn ? 1.38 : 1.0);
+    car["yaw"] = car["yaw"] + effTurn * dt;
+
+    // Longitudinal acceleration, braking & smooth coasting
+    let pitchBias = 0.0;
+    if (gasIn > 0.01) {
+        if (vFwd < -1.0) {
+            vFwd = vFwd + sp["brake"] * gasIn * dt;
+            pitchBias = 0.05;
+        } else {
+            let curve = math.max(0.32, 1.0 - math.max(0.0, vFwd) / (maxSpd * 1.15));
+            vFwd = vFwd + accel * curve * gasIn * dt;
+            if (gasIn > 0.5 && vFwd < maxSpd * 0.85) { pitchBias = 0.05; }
+        }
+    } else if (brakeIn > 0.01) {
+        if (vFwd > 1.0) {
+            vFwd = vFwd - sp["brake"] * brakeIn * dt;
+            pitchBias = -0.07;
+        } else {
+            vFwd = vFwd - (accel * 0.55) * brakeIn * dt;
+        }
+    } else {
+        vFwd = vFwd * math.exp(-1.10 * dt);
+    }
+
+    if (handbrakeIn) {
+        vFwd = vFwd * math.exp(-1.75 * dt);
+    }
+    vFwd = math.clamp(vFwd, -15.0, maxSpd);
+
+    // Frame-rate-independent exponential lateral tire grip
+    let grip = (handbrakeIn ? sp["driftGrip"] : sp["grip"]) * (car["flatTires"] ? 0.55 : 1.0);
+    vSide = vSide * math.exp(-grip * dt);
+    car["drifting"] = (math.abs(vSide) > 3.2 || (handbrakeIn && absSpd > 9.0));
+
+    // Reconstruct world velocity along updated heading
+    let nFwdX = math.sin(car["yaw"]);
+    let nFwdZ = math.cos(car["yaw"]);
+    let nRgtX = -nFwdZ;
+    let nRgtZ = nFwdX;
+    car["vx"] = nFwdX * vFwd + nRgtX * vSide;
+    car["vz"] = nFwdZ * vFwd + nRgtZ * vSide;
+    car["speed"] = vFwd;
+    car["latVel"] = vSide;
+
+    // Substepped position + wall-sliding collision to prevent tunneling at 90-124 m/s
+    let moveSpd = math.sqrt(car["vx"] * car["vx"] + car["vz"] * car["vz"]);
+    let substeps = math.max(1, math.ceil((moveSpd * dt) / 0.65));
+    let subDt = dt / substeps;
+    for sub in 0..substeps {
+        let nxtX = car["x"] + car["vx"] * subDt;
+        let nxtZ = car["z"] + car["vz"] * subDt;
+        let col = city.resolveCircleCollision(cityObj, nxtX, nxtZ, effRad, car["y"]);
+        car["x"] = col["x"];
+        car["z"] = col["z"];
+        if (col["hit"]) {
+            let nx = col["nx"];
+            let nz = col["nz"];
+            let vn = car["vx"] * nx + car["vz"] * nz;
+            if (vn < 0.0) {
+                let impactSpeed = -vn;
+                car["vx"] = (car["vx"] - nx * vn * 1.18) * 0.84;
+                car["vz"] = (car["vz"] - nz * vn * 1.18) * 0.84;
+                car["speed"] = car["vx"] * nFwdX + car["vz"] * nFwdZ;
+                if (impactSpeed > 12.5) {
+                    let dmg = (impactSpeed - 11.0) * 1.35;
+                    car["hp"] = math.max(0.0, car["hp"] - dmg);
+                    fxEvents.push({"kind": "crash", "x": car["x"], "y": car["y"] + 0.7, "z": car["z"], "force": impactSpeed});
+                }
+            }
+        }
+    }
+
+    // Ground height, Sloped Ramps & Landing
+    let gNow = city.getGroundHeightAndSlope(cityObj, car["x"], car["z"], car["y"]);
+    let groundY = gNow["y"];
+    let slopeDir = gNow["slopeX"] * nFwdX + gNow["slopeZ"] * nFwdZ;
+    let slopePitch = math.atan2(slopeDir, 1.0);
+
+    if (gNow["rampId"] >= 0 && car["y"] <= groundY + 0.65 && absSpd > 7.0) {
+        car["y"] = groundY;
+        if (slopeDir > 0.02) {
+            car["vy"] = math.max(car["vy"], absSpd * slopeDir * 0.90);
+        }
+        car["inRampId"] = gNow["rampId"];
+        if (car["stuntAir"] <= 0.01) {
+            car["stuntStartX"] = car["x"];
+            car["stuntStartZ"] = car["z"];
+        }
+    }
+
+    let stuntDist = 0.0;
+    let landed = jhooth;
+    if (car["y"] > groundY + 0.10 || car["vy"] > 0.25) {
+        car["vy"] = car["vy"] - 21.0 * dt;
+        car["y"] = car["y"] + car["vy"] * dt;
+        car["stuntAir"] = car["stuntAir"] + dt;
+        if (car["y"] <= groundY) {
+            car["y"] = groundY;
+            if (car["stuntAir"] > 0.55) {
+                let ddx = car["x"] - car["stuntStartX"];
+                let ddz = car["z"] - car["stuntStartZ"];
+                stuntDist = math.sqrt(ddx * ddx + ddz * ddz);
+                landed = sach;
+                fxEvents.push({"kind": "land", "x": car["x"], "y": car["y"] + 0.3, "z": car["z"], "force": math.abs(car["vy"])});
+            }
+            car["vy"] = 0.0;
+            car["stuntAir"] = 0.0;
+        }
+    } else {
+        car["y"] = groundY;
+        car["vy"] = 0.0;
+        car["stuntAir"] = 0.0;
+    }
+
+    // Water hazard stall (only when actually at/below water level — bridges stay dry!)
+    if (city.isWaterAt(cityObj, car["x"], car["y"], car["z"]) && car["hp"] > 12.0) {
+        car["vx"] = car["vx"] * math.exp(-4.0 * dt);
+        car["vz"] = car["vz"] * math.exp(-4.0 * dt);
+        car["hp"] = math.max(0.0, car["hp"] - 14.0 * dt);
+    }
+
+    // Continuous rotX (pitch: negative = nose UP) and rotZ (body roll)
+    let targetPitch = slopePitch;
+    if (math.abs(car["vy"]) > 1.2 && absSpd > 6.0) {
+        targetPitch = math.atan2(car["vy"], math.max(8.0, absSpd));
+    }
+    let wantRotX = math.clamp(-(targetPitch + pitchBias), -0.45, 0.45);
+    let spdRollScale = math.clamp(absSpd / 28.0, 0.0, 1.0);
+    let wantRotZ = math.clamp(car["steerCur"] * spdRollScale * 0.14 + car["latVel"] * 0.012, -0.18, 0.18);
+    let tiltLerp = math.min(1.0, dt * 12.0);
+    car["rotX"] = car["rotX"] + (wantRotX - car["rotX"]) * tiltLerp;
+    car["rotZ"] = car["rotZ"] + (wantRotZ - car["rotZ"]) * tiltLerp;
+
+    if (car["hp"] <= 0.0 && !car["exploded"]) {
+        car["exploded"] = sach;
+        car["siren"] = jhooth;
+        car["vy"] = 7.5;
+        fxEvents.push({"kind": "explode", "x": car["x"], "y": car["y"] + 1.0, "z": car["z"], "radius": 8.0});
+    } else if (car["hp"] < car["maxHp"] * 0.42) {
+        car["smokeCd"] = car["smokeCd"] - dt;
+        if (car["smokeCd"] <= 0.0) {
+            car["smokeCd"] = 0.16;
+            let sKind = (car["hp"] < car["maxHp"] * 0.18) ? "fire" : "smoke";
+            fxEvents.push({"kind": sKind, "x": car["x"] + nFwdX * 1.6, "y": car["y"] + 0.9, "z": car["z"] + nFwdZ * 1.6});
+        }
+        if (car["hp"] < car["maxHp"] * 0.14) {
+            car["hp"] = math.max(0.0, car["hp"] - 6.0 * dt);
+        }
+    } else if (car["drifting"]) {
+        car["smokeCd"] = car["smokeCd"] - dt;
+        if (car["smokeCd"] <= 0.0) {
+            car["smokeCd"] = 0.11;
+            fxEvents.push({"kind": "smoke", "x": car["x"] - nFwdX * 1.4, "y": car["y"] + 0.22, "z": car["z"] - nFwdZ * 1.4});
+        }
+    }
+
+    return {"stuntDist": stuntDist, "landed": landed};
+}
+
+fn stepVehicleCollisions(cars, fxEvents) {
+    let n = cars.length();
+    for i in 0..n {
+        let a = cars[i];
+        let spa = getVehicleSpec(a["type"]);
+        let radA = modelRadius(a["modelIdx"], spa["rad"]);
+        for j in (i + 1)..n {
+            let b = cars[j];
+            if (math.abs(a["y"] - b["y"]) > 2.5) { continue; }
+            let spb = getVehicleSpec(b["type"]);
+            let radB = modelRadius(b["modelIdx"], spb["rad"]);
+            let dx = b["x"] - a["x"];
+            let dz = b["z"] - a["z"];
+            let minD = radA + radB;
+            let d2 = dx * dx + dz * dz;
+            if (d2 < minD * minD && d2 > 0.001) {
+                let d = math.sqrt(d2);
+                let nx = dx / d;
+                let nz = dz / d;
+                let ov = minD - d;
+                let ma = spa["mass"];
+                let mb = spb["mass"];
+                let invSum = 1.0 / (ma + mb);
+                a["x"] = a["x"] - nx * ov * (mb * invSum);
+                a["z"] = a["z"] - nz * ov * (mb * invSum);
+                b["x"] = b["x"] + nx * ov * (ma * invSum);
+                b["z"] = b["z"] + nz * ov * (ma * invSum);
+
+                let relN = (b["vx"] - a["vx"]) * nx + (b["vz"] - a["vz"]) * nz;
+                if (relN < 0.0) {
+                    let jImp = -1.30 * relN * invSum;
+                    a["vx"] = a["vx"] - nx * jImp * mb;
+                    a["vz"] = a["vz"] - nz * jImp * mb;
+                    b["vx"] = b["vx"] + nx * jImp * ma;
+                    b["vz"] = b["vz"] + nz * jImp * ma;
+                    let force = -relN;
+                    if (force > 11.5) {
+                        let dmgA = (force - 10.5) * 1.25 * (mb * invSum);
+                        let dmgB = (force - 10.5) * 1.25 * (ma * invSum);
+                        if (!a["exploded"]) { a["hp"] = math.max(0.0, a["hp"] - dmgA); }
+                        if (!b["exploded"]) { b["hp"] = math.max(0.0, b["hp"] - dmgB); }
+                        fxEvents.push({"kind": "crash", "x": (a["x"] + b["x"]) * 0.5, "y": a["y"] + 0.7, "z": (a["z"] + b["z"]) * 0.5, "force": force});
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn driveAiTowards(car, tx, tz, targetSpd, cars, dt) {
+    let dx = tx - car["x"];
+    let dz = tz - car["z"];
+    let wantYaw = math.atan2(dx, dz);
+    let diff = wantYaw - car["yaw"];
+    while (diff > 3.14159) { diff = diff - 6.283185; }
+    while (diff < -3.14159) { diff = diff + 6.283185; }
+    let steer = math.clamp(diff * 2.1, -1.0, 1.0);
+
+    let blocked = jhooth;
+    let fx = math.sin(car["yaw"]);
+    let fz = math.cos(car["yaw"]);
+    for k in 0..cars.length() {
+        let o = cars[k];
+        if (o["id"] == car["id"]) { continue; }
+        let odx = o["x"] - car["x"];
+        let odz = o["z"] - car["z"];
+        if (odx * odx + odz * odz < 14.0 * 14.0) {
+            let dot = odx * fx + odz * fz;
+            if (dot > 2.0 && math.abs(odx * fz - odz * fx) < 3.4) { blocked = sach; }
+        }
+    }
+
+    let gas = blocked ? 0.0 : ((car["speed"] < targetSpd) ? 0.80 : 0.12);
+    let brk = blocked ? 0.85 : 0.0;
+    return {"steer": steer, "gas": gas, "brake": brk};
+}
+
+fn stepNpcTraffic(car, cityObj, cars, dt) {
+    let nodes = cityObj["roadNodes"];
+    if (nodes.length() <= 0) {
+        let tx0 = car["x"] + math.sin(car["yaw"]) * 18.0;
+        let tz0 = car["z"] + math.cos(car["yaw"]) * 18.0;
+        return driveAiTowards(car, tx0, tz0, 18.0, cars, dt);
+    }
+
+    let nid = car["navNode"];
+    if (nid < 0 || nid >= nodes.length()) {
+        nid = city.nearestRoadNode(cityObj, car["x"], car["z"]);
+        car["navNode"] = nid;
+    }
+
+    let tgt = nodes[nid];
+    let dx = tgt["x"] - car["x"];
+    let dz = tgt["z"] - car["z"];
+    if (dx * dx + dz * dz < 10.5 * 10.5) {
+        let adj = tgt["adj"];
+        if (adj.length() > 0) {
+            let choices = [];
+            for ai in 0..adj.length() {
+                if (adj[ai]["to"] != car["prevNavNode"]) {
+                    choices.push(adj[ai]["to"]);
+                }
+            }
+            let nxt = (choices.length() > 0) ? choices[(car["id"] + math.abs(math.floor(car["x"]))) % choices.length()] : adj[0]["to"];
+            car["prevNavNode"] = nid;
+            car["navNode"] = nxt;
+            tgt = nodes[nxt];
+        }
+    }
+    return driveAiTowards(car, tgt["x"], tgt["z"], 20.0, cars, dt);
+}
+
+fn findNearestVehicle(cars, px, pz, maxDist) {
+    let best = nalla;
+    let bestD2 = maxDist * maxDist;
+    for i in 0..cars.length() {
+        let c = cars[i];
+        if (c["exploded"]) { continue; }
+        let d2 = (c["x"] - px) * (c["x"] - px) + (c["z"] - pz) * (c["z"] - pz);
+        if (d2 < bestD2) {
+            bestD2 = d2;
+            best = c;
+        }
+    }
+    return best;
+}
+
+fn findVehicleById(cars, vid) {
+    for i in 0..cars.length() {
+        if (cars[i]["id"] == vid) { return cars[i]; }
+    }
+    return nalla;
+}

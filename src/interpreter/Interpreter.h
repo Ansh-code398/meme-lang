@@ -113,7 +113,7 @@ public:
         inputPromptCallback = cb;
     }
 
-    void setCurrentFilePath(const std::string &path) { currentFilePath = path; }
+    void setCurrentFilePath(const std::string &path);
     const std::string &getCurrentFilePath() const { return currentFilePath; }
 
     struct StackFrame {

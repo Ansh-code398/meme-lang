@@ -974,9 +974,7 @@ public:
                     method == "read_f32_le" || method == "write_f32_le" ||
                     method == "push_u16_le" || method == "push_u32_le" || method == "push_f32_le" ||
                     method == "reserve" || method == "clear" || method == "fill" ||
-                    method == "to_hex" || method == "from_hex" || method == "to_string" ||
-                    method == "read_bytes" || method == "padh_bytes" ||
-                    method == "write_bytes" || method == "likh_bytes") {
+                    method == "to_hex" || method == "from_hex" || method == "to_string") {
                     return objStr + "." + method + "(" + args + ")";
                 }
                 // String and container membership methods: wrap with MemeValue(...)
@@ -2734,6 +2732,15 @@ public:
         out << "    }\n";
         if (explicitTargetPlatform) {
             out << "    MemePlatform::setRuntimePlatformOverride(\"" << escapeString(targetPlatform) << "\");\n";
+        }
+        if (!currentSourceFile.empty()) {
+            std::error_code ec;
+            std::filesystem::path absSrc = std::filesystem::weakly_canonical(std::filesystem::path(currentSourceFile), ec);
+            if (ec || absSrc.empty()) {
+                absSrc = std::filesystem::absolute(std::filesystem::path(currentSourceFile), ec);
+            }
+            std::string srcStr = (!ec && !absSrc.empty()) ? absSrc.string() : currentSourceFile;
+            out << "    MemeNative::setSourceFilePath(\"" << escapeString(srcStr) << "\");\n";
         }
         out << "    env.auto_load();\n\n";
         out << "    try {\n";

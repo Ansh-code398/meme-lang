@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +21,7 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#include <mach-o/dyld.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -194,6 +196,9 @@ struct HostHooks {
 
     std::function<void(std::function<void()>)> dispatchMainThread;
     std::function<void()> requestRerender;
+
+    std::function<bool(const std::string &relPath, std::vector<uint8_t> &out)> readAssetBytes;
+    std::function<bool(const std::string &relPath)> assetExists;
 };
 
 struct NotificationRecord {
@@ -207,6 +212,9 @@ struct RuntimeState {
     std::string appId = "com.memelang.app";
     std::string appName = "MEME App";
     std::string windowTitle = "MEME App";
+    std::string packageName = "";
+    std::string sourceFilePath = "";
+    bool packagedMode = false;
     std::string clipboardFallback = "";
     int badgeCount = 0;
     bool notifyGranted = true;
@@ -324,6 +332,21 @@ inline void setAppIdentity(const std::string &id, const std::string &name) {
         state().appName = name;
         state().windowTitle = name;
     }
+}
+
+inline void setPackageName(const std::string &pkg) {
+    std::lock_guard<std::mutex> lock(state().mu);
+    state().packageName = pkg;
+}
+
+inline void setSourceFilePath(const std::string &path) {
+    std::lock_guard<std::mutex> lock(state().mu);
+    state().sourceFilePath = path;
+}
+
+inline void setPackagedMode(bool on) {
+    std::lock_guard<std::mutex> lock(state().mu);
+    state().packagedMode = on;
 }
 
 inline int registerAsyncCallback(AsyncCallback cb) {
@@ -1171,7 +1194,7 @@ inline void js_sync_storage() {
     });
 }
 
-inline void js_play_pcm_s16(const int16_t *samples, int count, int sampleRate, double volume, double pitch) {
+inline void js_play_pcm_s16(const int16_t *samples, int count, int sampleRate, double volume, double pitch, int soundId = 0) {
     if (!samples || count <= 0 || sampleRate <= 0) return;
     EM_ASM({
         try {
@@ -1183,31 +1206,176 @@ inline void js_play_pcm_s16(const int16_t *samples, int count, int sampleRate, d
                 if (!window.__memeAudioCtx) window.__memeAudioCtx = new Ctx();
                 ctx = window.__memeAudioCtx;
             }
-            if (ctx.state === "suspended" && ctx.resume) ctx.resume().catch(function(){});
-            var heap16 = (typeof Module !== "undefined" && Module.HEAP16)
-                ? Module.HEAP16
-                : (typeof HEAP16 !== "undefined" ? HEAP16 : null);
-            if (!heap16) return;
-            var ptr = $0 >> 1;
-            var n = $1;
-            var sr = $2;
-            var vol = $3;
-            var pch = $4;
-            var buf = ctx.createBuffer(1, n, Math.max(8000, Math.min(192000, sr)));
-            var ch = buf.getChannelData(0);
-            for (var i = 0; i < n; i++) ch[i] = heap16[ptr + i] / 32768.0;
-            var src = ctx.createBufferSource();
-            src.buffer = buf;
-            if (src.playbackRate) src.playbackRate.value = Math.max(0.1, Math.min(4.0, pch));
-            var gain = ctx.createGain();
-            gain.gain.value = Math.max(0.0, Math.min(2.0, vol * 1.25));
-            src.connect(gain);
-            gain.connect(ctx.destination);
-            src.start(0);
+            if (!window.__memeAudioBus && ctx.createDynamicsCompressor) {
+                var comp = ctx.createDynamicsCompressor();
+                comp.threshold.value = -10;
+                comp.knee.value = 12;
+                comp.ratio.value = 6;
+                comp.attack.value = 0.003;
+                comp.release.value = 0.12;
+                comp.connect(ctx.destination);
+                window.__memeAudioBus = comp;
+            }
+            var dest = window.__memeAudioBus || ctx.destination;
+            var cache = window.__memeAudioCache || (window.__memeAudioCache = new Map());
+            var sid = $5 | 0;
+            var n = $1 | 0;
+            var sr = Math.max(8000, Math.min(192000, $2 | 0));
+            var key = sid > 0 ? (sid + ":" + n + ":" + sr) : null;
+            var buf = key ? cache.get(key) : null;
+            if (!buf) {
+                var heap16 = (typeof Module !== "undefined" && Module.HEAP16)
+                    ? Module.HEAP16
+                    : (typeof HEAP16 !== "undefined" ? HEAP16 : null);
+                if (!heap16) return;
+                var ptr = ($0 >>> 1);
+                buf = ctx.createBuffer(1, n, sr);
+                var ch = buf.getChannelData(0);
+                var fade = Math.min(64, n >> 3);
+                for (var i = 0; i < n; i++) {
+                    var env = 1.0;
+                    if (fade > 0) {
+                        if (i < fade) env = i / fade;
+                        else if (i >= n - fade) env = (n - 1 - i) / fade;
+                    }
+                    ch[i] = (heap16[ptr + i] / 32768.0) * env;
+                }
+                if (key) {
+                    if (cache.size > 128) cache.clear();
+                    cache.set(key, buf);
+                }
+            }
+            var vol = Math.max(0.0, Math.min(1.5, $3));
+            var pch = Math.max(0.1, Math.min(4.0, $4));
+            var playBuf = function() {
+                try {
+                    var src = ctx.createBufferSource();
+                    src.buffer = buf;
+                    if (src.playbackRate) src.playbackRate.value = pch;
+                    var gain = ctx.createGain();
+                    gain.gain.value = vol;
+                    src.connect(gain);
+                    gain.connect(dest);
+                    src.start(0);
+                } catch (e2) {}
+            };
+            if (ctx.state === "running") {
+                playBuf();
+            } else if (ctx.resume) {
+                if (!window.__memeAudioQueue) window.__memeAudioQueue = [];
+                if (window.__memeAudioQueue.length < 4) window.__memeAudioQueue.push(playBuf);
+                ctx.resume().then(function() {
+                    var q = window.__memeAudioQueue || [];
+                    window.__memeAudioQueue = [];
+                    while (q.length > 0) { q.shift()(); }
+                }).catch(function(){});
+            }
         } catch (e) {}
-    }, samples, count, sampleRate, volume, pitch);
+    }, samples, count, sampleRate, volume, pitch, soundId);
 }
 #endif
+
+inline bool normalizeAssetRelPath(const std::string &raw, std::string &cleanOut) {
+    cleanOut.clear();
+    if (raw.empty()) return false;
+    if (raw.find('\0') != std::string::npos) return false;
+    if (raw.front() == '/' || raw.front() == '\\') return false;
+    if (raw.size() >= 2 && std::isalpha(static_cast<unsigned char>(raw[0])) && raw[1] == ':') return false;
+    std::string norm = raw;
+    for (char &ch : norm) {
+        if (ch == '\\') ch = '/';
+    }
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= norm.size()) {
+        size_t slash = norm.find('/', start);
+        if (slash == std::string::npos) slash = norm.size();
+        std::string seg = norm.substr(start, slash - start);
+        if (seg == "..") {
+            return false;
+        }
+        if (!seg.empty() && seg != ".") {
+            parts.push_back(std::move(seg));
+        }
+        if (slash == norm.size()) break;
+        start = slash + 1;
+    }
+    if (parts.empty()) return false;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) cleanOut.push_back('/');
+        cleanOut += parts[i];
+    }
+    return !cleanOut.empty();
+}
+
+inline bool readRegularFileBytes(const std::filesystem::path &p, std::vector<uint8_t> &out) {
+    out.clear();
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec) || ec) return false;
+    std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) return false;
+    std::streamsize sz = ifs.tellg();
+    if (sz < 0) return false;
+    if (static_cast<uint64_t>(sz) > 512ULL * 1024ULL * 1024ULL) return false;
+    ifs.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(sz));
+    if (sz > 0) {
+        ifs.read(reinterpret_cast<char *>(out.data()), sz);
+        if (!ifs) {
+            out.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool probeAssetDir(const std::filesystem::path &dir, const std::string &cleanRel, std::vector<uint8_t> *outBytes) {
+    if (dir.empty() || cleanRel.empty()) return false;
+    std::error_code ec;
+    std::filesystem::path full = dir / std::filesystem::path(cleanRel);
+    if (!std::filesystem::is_regular_file(full, ec) || ec) return false;
+    std::filesystem::path cDir = std::filesystem::weakly_canonical(dir, ec);
+    if (ec || cDir.empty()) return false;
+    if (cDir.filename().empty() && cDir != cDir.root_path()) cDir = cDir.parent_path();
+    std::filesystem::path cFull = std::filesystem::weakly_canonical(full, ec);
+    if (ec || cFull.empty()) return false;
+    auto itD = cDir.begin(), itF = cFull.begin();
+    for (; itD != cDir.end(); ++itD, ++itF) {
+        if (itF == cFull.end() || *itD != *itF) return false;
+    }
+    if (!outBytes) return true;
+    return readRegularFileBytes(cFull, *outBytes);
+}
+
+inline std::filesystem::path currentExecutablePath() {
+#if defined(__APPLE__)
+    uint32_t sz = 0;
+    _NSGetExecutablePath(nullptr, &sz);
+    if (sz > 0) {
+        std::string buf(sz, '\0');
+        if (_NSGetExecutablePath(buf.data(), &sz) == 0) {
+            std::error_code ec;
+            auto p = std::filesystem::weakly_canonical(std::filesystem::path(buf.c_str()), ec);
+            return ec ? std::filesystem::path(buf.c_str()) : p;
+        }
+    }
+#elif defined(_WIN32)
+    wchar_t wbuf[32768] = {};
+    DWORD len = GetModuleFileNameW(nullptr, wbuf, 32768);
+    if (len > 0 && len < 32768) {
+        return std::filesystem::path(std::wstring(wbuf, len));
+    }
+#elif defined(__linux__) && !defined(__ANDROID__)
+    char buf[4096] = {};
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        std::error_code ec;
+        auto p = std::filesystem::weakly_canonical(std::filesystem::path(std::string(buf, static_cast<size_t>(n))), ec);
+        return ec ? std::filesystem::path(std::string(buf, static_cast<size_t>(n))) : p;
+    }
+#endif
+    return {};
+}
 
 } // namespace detail
 
@@ -2296,7 +2464,7 @@ inline bool playPcm(int soundId, double volume = 1.0, double pitch = 1.0) {
         return hooks().playPcm(soundId, vol, pch);
     }
 #if defined(__EMSCRIPTEN__)
-    detail::js_play_pcm_s16(copy.samples.data(), static_cast<int>(copy.samples.size()), copy.sampleRate, vol, pch);
+    detail::js_play_pcm_s16(copy.samples.data(), static_cast<int>(copy.samples.size()), copy.sampleRate, vol, pch, soundId);
     return true;
 #else
     (void)copy;
@@ -2357,6 +2525,127 @@ inline bool focusWindow() {
 inline bool hideKeyboard() {
     if (hooks().hideKeyboard) return hooks().hideKeyboard();
     return false;
+}
+
+namespace detail {
+
+inline bool resolveAssetImpl(const std::string &relPath, std::vector<uint8_t> *outBytes) {
+    if (outBytes) outBytes->clear();
+    std::string cleanRel;
+    if (!normalizeAssetRelPath(relPath, cleanRel)) return false;
+
+    // 1. Explicit MEME_ASSET_DIR override
+    if (const char *envDir = std::getenv("MEME_ASSET_DIR")) {
+        if (*envDir && probeAssetDir(std::filesystem::path(envDir), cleanRel, outBytes)) {
+            return true;
+        }
+    }
+
+    // 2. Host hook (e.g., Android AAssetManager or Apple bundle)
+    {
+        auto readHook = hooks().readAssetBytes;
+        auto existsHook = hooks().assetExists;
+        if (outBytes) {
+            if (readHook) {
+                std::vector<uint8_t> tmp;
+                if (readHook(cleanRel, tmp)) {
+                    *outBytes = std::move(tmp);
+                    return true;
+                }
+            }
+        } else {
+            if (existsHook) {
+                if (existsHook(cleanRel)) return true;
+            } else if (readHook) {
+                std::vector<uint8_t> tmp;
+                if (readHook(cleanRel, tmp)) return true;
+            }
+        }
+    }
+
+    std::string pkgName;
+    std::string srcPath;
+    bool isPackaged = false;
+    {
+        std::lock_guard<std::mutex> lock(state().mu);
+        pkgName = state().packageName;
+        srcPath = state().sourceFilePath;
+        isPackaged = state().packagedMode;
+    }
+
+    // 3. Platform built-in bundle / exe / MEMFS paths
+#if defined(__EMSCRIPTEN__)
+    if (probeAssetDir(std::filesystem::path("/assets"), cleanRel, outBytes)) return true;
+    if (probeAssetDir(std::filesystem::path("assets"), cleanRel, outBytes)) return true;
+#elif defined(__APPLE__)
+    {
+        std::filesystem::path exePath = currentExecutablePath();
+        if (!exePath.empty()) {
+            std::filesystem::path exeDir = exePath.parent_path();
+            if (probeAssetDir(exeDir.parent_path() / "Resources" / "assets", cleanRel, outBytes)) return true;
+            if (probeAssetDir(exeDir / "assets", cleanRel, outBytes)) return true;
+        }
+    }
+#elif defined(_WIN32)
+    {
+        std::filesystem::path exePath = currentExecutablePath();
+        if (!exePath.empty()) {
+            if (probeAssetDir(exePath.parent_path() / "assets", cleanRel, outBytes)) return true;
+        }
+    }
+#elif defined(__linux__) && !defined(__ANDROID__)
+    {
+        std::filesystem::path exePath = currentExecutablePath();
+        if (!exePath.empty()) {
+            if (probeAssetDir(exePath.parent_path() / "assets", cleanRel, outBytes)) return true;
+            if (pkgName.empty()) pkgName = exePath.filename().string();
+        }
+        if (!pkgName.empty()) {
+            if (probeAssetDir(std::filesystem::path("/usr/share") / pkgName / "assets", cleanRel, outBytes)) return true;
+            if (probeAssetDir(std::filesystem::path("/usr/local/share") / pkgName / "assets", cleanRel, outBytes)) return true;
+            if (const char *home = std::getenv("HOME")) {
+                if (*home && probeAssetDir(std::filesystem::path(home) / ".local" / "share" / pkgName / "assets", cleanRel, outBytes)) {
+                    return true;
+                }
+            }
+        }
+    }
+#endif
+
+    // 4. Dev fallback (ONLY when !packagedMode)
+    if (!isPackaged) {
+        std::error_code ec;
+        std::filesystem::path cwd = std::filesystem::current_path(ec);
+        if (!ec && probeAssetDir(cwd / "assets", cleanRel, outBytes)) return true;
+
+        if (!srcPath.empty()) {
+            std::filesystem::path srcDir = std::filesystem::path(srcPath).parent_path();
+            if (!srcDir.empty()) {
+                if (probeAssetDir(srcDir / "assets", cleanRel, outBytes)) return true;
+                if (srcDir.has_parent_path() && probeAssetDir(srcDir.parent_path() / "assets", cleanRel, outBytes)) return true;
+                std::filesystem::path cur = srcDir;
+                for (int depth = 0; depth < 4 && !cur.empty(); ++depth) {
+                    if (std::filesystem::exists(cur / "tapri.json", ec) && !ec) {
+                        if (probeAssetDir(cur / "assets", cleanRel, outBytes)) return true;
+                    }
+                    if (!cur.has_parent_path() || cur == cur.parent_path()) break;
+                    cur = cur.parent_path();
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+} // namespace detail
+
+inline bool assetExists(const std::string &relPath) {
+    return detail::resolveAssetImpl(relPath, nullptr);
+}
+
+inline bool readAssetBytes(const std::string &relPath, std::vector<uint8_t> &outBytes) {
+    return detail::resolveAssetImpl(relPath, &outBytes);
 }
 
 } // namespace MemeNative

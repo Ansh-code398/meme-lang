@@ -6,6 +6,7 @@
 #include <android/keycodes.h>
 #include <android/looper.h>
 #include <android/configuration.h>
+#include <android/asset_manager.h>
 #include <android/sensor.h>
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
@@ -148,10 +149,20 @@ inline GlMat4 buildGlView(float cx, float cy, float cz, float yaw, float pitch) 
     return v;
 }
 
-inline GlMat4 buildGlModel(float mx, float my, float mz, float rotY, float scale) {
-    float c = std::cos(rotY), s = std::sin(rotY);
+inline GlMat4 buildGlModel(float mx, float my, float mz, float rotY, float scale, float rotX = 0.0f, float rotZ = 0.0f) {
+    float cx = std::cos(rotX), sx = std::sin(rotX);
+    float cy = std::cos(rotY), sy = std::sin(rotY);
+    float cz = std::cos(rotZ), sz = std::sin(rotZ);
     GlMat4 m{};
-    m.m[0] = c * scale; m.m[2] = -s * scale; m.m[5] = scale; m.m[8] = s * scale; m.m[10] = c * scale;
+    m.m[0]  = (cy * cz + sy * sx * sz) * scale;
+    m.m[1]  = (cx * sz) * scale;
+    m.m[2]  = (-sy * cz + cy * sx * sz) * scale;
+    m.m[4]  = (-cy * sz + sy * sx * cz) * scale;
+    m.m[5]  = (cx * cz) * scale;
+    m.m[6]  = (sy * sz + cy * sx * cz) * scale;
+    m.m[8]  = (sy * cx) * scale;
+    m.m[9]  = (-sx) * scale;
+    m.m[10] = (cy * cx) * scale;
     m.m[12] = mx; m.m[13] = my; m.m[14] = mz; m.m[15] = 1.0f;
     return m;
 }
@@ -553,7 +564,7 @@ void drawGlesFrame(AndroidAppState *st, MemeUI::UiSession *sess) {
                     if (dc.passMode != mode) continue;
                     auto mit = st->mesh3dCache.find(dc.meshId);
                     if (mit == st->mesh3dCache.end() || !mit->second.vbo || !mit->second.ibo || mit->second.indexCount == 0) continue;
-                    GlMat4 model = buildGlModel(dc.modelX, dc.modelY, dc.modelZ, dc.rotY, dc.scale);
+                    GlMat4 model = buildGlModel(dc.modelX, dc.modelY, dc.modelZ, dc.rotY, dc.scale, dc.rotX, dc.rotZ);
                     GlMat4 mvp = mulGlMat4(vp, model);
                     glUniformMatrix4fv(st->l3Mvp, 1, GL_FALSE, mvp.m);
                     glUniformMatrix4fv(st->l3Model, 1, GL_FALSE, model.m);
@@ -817,6 +828,44 @@ void bindAndroidNativeHooks(AndroidAppState *st) {
     };
 
     auto &h = MemeNative::hooks();
+    static std::mutex s_androidAssetMu;
+    h.assetExists = [st](const std::string &relPath) -> bool {
+        std::string cleanRel;
+        if (!MemeNative::detail::normalizeAssetRelPath(relPath, cleanRel)) return false;
+        if (!st || !st->activity || !st->activity->assetManager) return false;
+        std::lock_guard<std::mutex> lk(s_androidAssetMu);
+        AAsset *a = AAssetManager_open(st->activity->assetManager, cleanRel.c_str(), AASSET_MODE_UNKNOWN);
+        if (!a) return false;
+        AAsset_close(a);
+        return true;
+    };
+    h.readAssetBytes = [st](const std::string &relPath, std::vector<uint8_t> &out) -> bool {
+        out.clear();
+        std::string cleanRel;
+        if (!MemeNative::detail::normalizeAssetRelPath(relPath, cleanRel)) return false;
+        if (!st || !st->activity || !st->activity->assetManager) return false;
+        std::lock_guard<std::mutex> lk(s_androidAssetMu);
+        AAsset *a = AAssetManager_open(st->activity->assetManager, cleanRel.c_str(), AASSET_MODE_BUFFER);
+        if (!a) return false;
+        off64_t len = AAsset_getLength64(a);
+        if (len < 0 || static_cast<uint64_t>(len) > 512ULL * 1024ULL * 1024ULL) {
+            AAsset_close(a);
+            return false;
+        }
+        out.resize(static_cast<size_t>(len));
+        size_t pos = 0;
+        while (pos < out.size()) {
+            int rd = AAsset_read(a, out.data() + pos, out.size() - pos);
+            if (rd <= 0) break;
+            pos += static_cast<size_t>(rd);
+        }
+        AAsset_close(a);
+        if (pos != out.size()) {
+            out.clear();
+            return false;
+        }
+        return true;
+    };
     h.requestRerender = []() {
         meme_host_rerender();
         if (auto *s = meme_host_get_session()) s->needsRender = true;

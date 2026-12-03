@@ -1,0 +1,182 @@
+// apps/memecity/src/save.meme
+// 'MCT1' Multi-Slot Save Manager & Persistent Settings for MEME City (Mumbai)
+
+import "file";
+import "native";
+import "math";
+
+fn getBaseDir() {
+    let p = native.paths();
+    let dir = p["appData"];
+    if (dir == "" || dir == nalla) { return "."; }
+    return dir;
+}
+
+fn getSlotPath(slotIdx) {
+    return getBaseDir() + "/memecity_slot_" + string(slotIdx) + ".txt";
+}
+
+fn getSettingsPath() {
+    return getBaseDir() + "/memecity_settings.txt";
+}
+
+fn parseIntSafe(txt, defVal) {
+    if (txt == "" || txt == nalla) { return defVal; }
+    let digits = "0123456789";
+    let neg = jhooth;
+    let val = 0;
+    for i in 0..txt.length() {
+        let ch = txt[i];
+        if (i == 0 && ch == "-" && txt.length() > 1) { neg = sach; continue; }
+        let d = -1;
+        for di in 0..10 {
+            if (digits[di] == ch) { d = di; }
+        }
+        if (d < 0) { return defVal; }
+        val = val * 10 + d;
+    }
+    return neg ? (-val) : val;
+}
+
+fn splitStr(str, sep) {
+    let parts = [];
+    let cur = "";
+    for i in 0..str.length() {
+        let ch = str[i];
+        if (ch == sep) { parts.push(cur); cur = ""; }
+        else { cur = cur + ch; }
+    }
+    parts.push(cur);
+    return parts;
+}
+
+fn defaultSettings() {
+    return {
+        "renderDist": 5,   // chunk radius (3..6) -> 250m..500m
+        "fov": 54.0,       // crisp cinematic 54 deg vertical (~85 deg horizontal)
+        "sens": 1.0,
+        "muted": jhooth,
+        "musicOn": sach,
+        "maxFps": 60,
+        "winPreset": 1,    // 0=854x480, 1=1040x720, 2=1280x720, 3=1600x900
+        "touchPref": "auto",
+        "showF3": jhooth
+    };
+}
+
+fn saveSettings(cfg) {
+    let txt = "renderDist=" + string(cfg["renderDist"]) + "\n"
+            + "fov=" + string(math.floor(cfg["fov"])) + "\n"
+            + "sens=" + string(math.floor(cfg["sens"] * 100.0)) + "\n"
+            + "muted=" + (cfg["muted"] ? "1" : "0") + "\n"
+            + "musicOn=" + (cfg["musicOn"] ? "1" : "0") + "\n"
+            + "maxFps=" + string(cfg["maxFps"]) + "\n"
+            + "winPreset=" + string(cfg["winPreset"]) + "\n"
+            + "touchPref=" + cfg["touchPref"] + "\n"
+            + "showF3=" + (cfg["showF3"] ? "1" : "0") + "\n";
+    file.write(getSettingsPath(), txt);
+    native.app.syncStorage();
+}
+
+fn loadSettings() {
+    let cfg = defaultSettings();
+    let p = getSettingsPath();
+    if (!file.hai_kya(p)) { return cfg; }
+    let txt = file.read(p);
+    let lines = splitStr(txt, "\n");
+    for i in 0..lines.length() {
+        let ln = lines[i];
+        if (ln == "") { continue; }
+        let kv = splitStr(ln, "=");
+        if (kv.length() >= 2) {
+            let k = kv[0]; let v = kv[1];
+            if (k == "renderDist") { cfg["renderDist"] = math.clamp(parseIntSafe(v, 5), 2, 6); }
+            else if (k == "fov") { cfg["fov"] = math.clamp(parseIntSafe(v, 54) * 1.0, 44.0, 76.0); }
+            else if (k == "sens") { cfg["sens"] = math.clamp(parseIntSafe(v, 100) / 100.0, 0.25, 2.5); }
+            else if (k == "muted") { cfg["muted"] = (v == "1"); }
+            else if (k == "musicOn") { cfg["musicOn"] = (v == "1"); }
+            else if (k == "maxFps") { cfg["maxFps"] = math.clamp(parseIntSafe(v, 60), 0, 240); }
+            else if (k == "winPreset") { cfg["winPreset"] = math.clamp(parseIntSafe(v, 1), 0, 3); }
+            else if (k == "touchPref") { cfg["touchPref"] = v; }
+            else if (k == "showF3") { cfg["showF3"] = (v == "1"); }
+        }
+    }
+    return cfg;
+}
+
+fn saveGameSlot(slotIdx, pl, ms) {
+    let ownStr = "";
+    let ammoStr = "";
+    for wi in 0..5 {
+        ownStr = ownStr + (pl["owned"][wi] ? "1" : "0") + (wi < 4 ? "," : "");
+        ammoStr = ammoStr + string(pl["ammo"][wi]) + (wi < 4 ? "," : "");
+    }
+    let st = ms["stats"];
+    let txt = "MAGIC=MCT1\n"
+            + "cash=" + string(pl["cash"]) + "\n"
+            + "hp=" + string(math.floor(pl["hp"])) + "\n"
+            + "armor=" + string(math.floor(pl["armor"])) + "\n"
+            + "x=" + string(math.floor(pl["x"] * 10.0)) + "\n"
+            + "y=" + string(math.floor(pl["y"] * 100.0)) + "\n"
+            + "z=" + string(math.floor(pl["z"] * 10.0)) + "\n"
+            + "storyIdx=" + string(ms["storyIdx"]) + "\n"
+            + "stuntsMask=" + string(pl["stuntsMask"]) + "\n"
+            + "stuntsCount=" + string(pl["stuntsCount"]) + "\n"
+            + "owned=" + ownStr + "\n"
+            + "ammo=" + ammoStr + "\n"
+            + "taxi=" + string(st["taxiDone"]) + "\n"
+            + "vigilante=" + string(st["vigilanteDone"]) + "\n"
+            + "race=" + string(st["raceDone"]) + "\n"
+            + "courier=" + string(st["courierDone"]) + "\n";
+    file.write(getSlotPath(slotIdx), txt);
+    native.app.syncStorage();
+}
+
+fn slotSummary(slotIdx) {
+    let p = getSlotPath(slotIdx);
+    if (!file.hai_kya(p)) { return nalla; }
+    let txt = file.read(p);
+    let lines = splitStr(txt, "\n");
+    let map = {};
+    for i in 0..lines.length() {
+        let kv = splitStr(lines[i], "=");
+        if (kv.length() >= 2) { map[kv[0]] = kv[1]; }
+    }
+    if (!map.has("MAGIC") || map["MAGIC"] != "MCT1") { return nalla; }
+    return {
+        "slot": slotIdx,
+        "cash": parseIntSafe(map.has("cash") ? map["cash"] : "450", 450),
+        "storyIdx": parseIntSafe(map.has("storyIdx") ? map["storyIdx"] : "0", 0),
+        "stuntsCount": parseIntSafe(map.has("stuntsCount") ? map["stuntsCount"] : "0", 0),
+        "raw": map
+    };
+}
+
+fn applyLoadedSlot(summary, pl, ms) {
+    if (summary == nalla) { return jhooth; }
+    let m = summary["raw"];
+    pl["cash"] = summary["cash"];
+    pl["hp"] = math.clamp(parseIntSafe(m.has("hp") ? m["hp"] : "100", 100) * 1.0, 20.0, 100.0);
+    pl["armor"] = math.clamp(parseIntSafe(m.has("armor") ? m["armor"] : "25", 25) * 1.0, 0.0, 100.0);
+    pl["x"] = parseIntSafe(m.has("x") ? m["x"] : "-858", -858) / 10.0;
+    pl["y"] = parseIntSafe(m.has("y") ? m["y"] : "10", 10) / 100.0;
+    pl["z"] = parseIntSafe(m.has("z") ? m["z"] : "959", 959) / 10.0;
+    pl["vy"] = 0.0;
+    pl["inCarId"] = -1;
+    pl["stuntsMask"] = parseIntSafe(m.has("stuntsMask") ? m["stuntsMask"] : "0", 0);
+    pl["stuntsCount"] = summary["stuntsCount"];
+    ms["storyIdx"] = summary["storyIdx"];
+    if (m.has("owned")) {
+        let ow = splitStr(m["owned"], ",");
+        for i in 0..math.min(5, ow.length()) { pl["owned"][i] = (ow[i] == "1"); }
+    }
+    if (m.has("ammo")) {
+        let am = splitStr(m["ammo"], ",");
+        for i in 0..math.min(5, am.length()) { pl["ammo"][i] = parseIntSafe(am[i], 0); }
+    }
+    if (m.has("taxi")) { ms["stats"]["taxiDone"] = parseIntSafe(m["taxi"], 0); }
+    if (m.has("vigilante")) { ms["stats"]["vigilanteDone"] = parseIntSafe(m["vigilante"], 0); }
+    if (m.has("race")) { ms["stats"]["raceDone"] = parseIntSafe(m["race"], 0); }
+    if (m.has("courier")) { ms["stats"]["courierDone"] = parseIntSafe(m["courier"], 0); }
+    return sach;
+}

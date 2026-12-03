@@ -1,0 +1,520 @@
+// apps/memecity/src/city.meme
+// MCW1 Baked City Loader: Spatial Hash Colliders, Connected Road Graph, Ramps, Landmarks & Water Rects
+
+import "math";
+import "native";
+
+let CELL_SIZE = 64.0;
+let CHUNK_SIZE = 100.0; // Exported for HUD/fog compatibility
+
+let LM_SAFEHOUSE = 0;
+let LM_BANK = 1;
+let LM_POLICE = 2;
+let LM_HOSPITAL = 3;
+let LM_BUSINESS = 4;
+let LM_STADIUM = 5;
+let LM_GAS = 6;
+let LM_PARK = 7;
+let LM_SPRAY = 8;
+let LM_AMMU = 9;
+
+fn landmarkKindToName(k) {
+    if (k == 0) { return "safehouse"; }
+    if (k == 1) { return "bank"; }
+    if (k == 2) { return "policestation"; }
+    if (k == 3) { return "hospital_a"; }
+    if (k == 4) { return "businesscenter"; }
+    if (k == 5) { return "nationalstadium"; }
+    if (k == 6) { return "gasstation"; }
+    if (k == 7) { return "park"; }
+    if (k == 8) { return "spray"; }
+    return "ammu";
+}
+
+fn landmarkDisplayName(k, subIdx) {
+    if (k == 0) { return "Baburao Star Garage"; }
+    if (k == 1) { return "Laxmi Chit Vault Bank"; }
+    if (k == 2) { return "Mumbai Police Station " + string(subIdx + 1); }
+    if (k == 3) { return (subIdx == 0) ? "KEM Hospital North" : "City Hospital South"; }
+    if (k == 4) { return "Nariman Business Center " + string(subIdx + 1); }
+    if (k == 5) { return "Wankhede National Stadium"; }
+    if (k == 6) { return "Mumbai Petrol Pump " + string(subIdx + 1); }
+    if (k == 7) { return (subIdx == 0) ? "Shivaji Park Plaza" : "Oval Maidan Park " + string(subIdx + 1); }
+    if (k == 8) { return (subIdx == 0) ? "Chor Bazaar Respray" : "East Pay 'n' Spray"; }
+    return (subIdx == 0) ? "Lamington Asla Store" : "South Asla Depot";
+}
+
+fn gridCellX(cityObj, x) {
+    return math.clamp(math.floor((x - cityObj["minX"]) / CELL_SIZE), 0, cityObj["gridW"] - 1);
+}
+
+fn gridCellZ(cityObj, z) {
+    return math.clamp(math.floor((z - cityObj["minZ"]) / CELL_SIZE), 0, cityObj["gridH"] - 1);
+}
+
+fn bucketKey(cityObj, gx, gz) {
+    return gx * cityObj["gridH"] + gz;
+}
+
+fn getDistrictName(x, z) {
+    if (x < -190.0) { return "Marine Drive & Sea Link"; }
+    if (x >= 210.0 && z >= 120.0) { return "Wankhede Stadium & East"; }
+    if (x >= 200.0 && z < 120.0) { return "Nariman Bank & Docks"; }
+    if (x >= 4.0 && x <= 110.0 && z >= 50.0 && z <= 105.0) { return "Bandra-Worli Bridge"; }
+    if (z >= 150.0) { return "Bandra Pali Hill"; }
+    if (z <= -50.0) { return "Dadar Midtown"; }
+    return "Baburao Central Mumbai";
+}
+
+fn isWaterAt(cityObj, x, y, z) {
+    let wrs = cityObj["waterRects"];
+    for i in 0..wrs.length() {
+        let wr = wrs[i];
+        if (x >= wr["minX"] && x <= wr["maxX"] && z >= wr["minZ"] && z <= wr["maxZ"]) {
+            if (y <= wr["waterY"] + 0.5) {
+                return sach;
+            }
+        }
+    }
+    return jhooth;
+}
+
+fn isWaterPos(cityObj, x, z) {
+    return isWaterAt(cityObj, x, 0.0, z);
+}
+
+fn getLandmarksByKind(cityObj, kindQuery) {
+    let list = cityObj["landmarkList"];
+    let out = [];
+    for i in 0..list.length() {
+        let lm = list[i];
+        if (lm["kindName"] == kindQuery || lm["kind"] == kindQuery) {
+            out.push(lm);
+        }
+    }
+    return out;
+}
+
+fn findNearestLandmark(cityObj, kindQuery, x, z) {
+    let list = cityObj["landmarkList"];
+    let best = nalla;
+    let bestD2 = 999999999.0;
+    for i in 0..list.length() {
+        let lm = list[i];
+        if (lm["kindName"] == kindQuery || lm["kind"] == kindQuery) {
+            let dx = lm["x"] - x;
+            let dz = lm["z"] - z;
+            let d2 = dx * dx + dz * dz;
+            if (d2 < bestD2) {
+                bestD2 = d2;
+                best = lm;
+            }
+        }
+    }
+    return best;
+}
+
+fn nearestRoadNode(cityObj, x, z) {
+    let nodes = cityObj["roadNodes"];
+    let best = 0;
+    let bestD2 = 999999999.0;
+    for i in 0..nodes.length() {
+        let n = nodes[i];
+        let dx = n["x"] - x;
+        let dz = n["z"] - z;
+        let d2 = dx * dx + dz * dz;
+        if (d2 < bestD2) {
+            bestD2 = d2;
+            best = i;
+        }
+    }
+    return best;
+}
+
+fn createCity() {
+    let b = native.assets.readBytes("city_world.bin");
+    let minX = -410.0; let maxX = 595.0;
+    let minZ = -240.0; let maxZ = 370.0;
+    let chunks = [];
+    let roadNodes = [];
+    let roadEdges = [];
+    let roadRects = [];
+    let buildings = [];
+    let landmarkList = [];
+    let parkedSpawns = [];
+    let waterRects = [];
+
+    if (b.length() >= 52 && b.read_u32_le(0) == 827802445) {
+        let bMinX = b.read_f32_le(4);
+        let bMaxX = b.read_f32_le(8);
+        let bMinZ = b.read_f32_le(12);
+        let bMaxZ = b.read_f32_le(16);
+        let chunkCount = b.read_u32_le(20);
+        let roadNodeCount = b.read_u32_le(24);
+        let roadEdgeCount = b.read_u32_le(28);
+        let roadRectCount = b.read_u32_le(32);
+        let bldgCount = b.read_u32_le(36);
+        let landmarkCount = b.read_u32_le(40);
+        let parkedCarCount = b.read_u32_le(44);
+        let waterRectCount = b.read_u32_le(48);
+
+        let expectedBytes = 52 + chunkCount * 28 + roadNodeCount * 16 + roadEdgeCount * 16 + roadRectCount * 24 + bldgCount * 28 + landmarkCount * 20 + parkedCarCount * 24 + waterRectCount * 20;
+        let countsValid = (chunkCount <= 4096 && roadNodeCount <= 100000 && roadEdgeCount <= 200000 && roadRectCount <= 100000 && bldgCount <= 100000 && landmarkCount <= 10000 && parkedCarCount <= 100000 && waterRectCount <= 10000);
+        if (countsValid && b.length() >= expectedBytes) {
+            minX = bMinX;
+            maxX = bMaxX;
+            minZ = bMinZ;
+            maxZ = bMaxZ;
+            let off = 52;
+            for ci in 0..chunkCount {
+                let cid = b.read_u32_le(off);
+                let cx = b.read_f32_le(off + 4);
+                let cz = b.read_f32_le(off + 8);
+                let cMinX = b.read_f32_le(off + 12);
+                let cMaxX = b.read_f32_le(off + 16);
+                let cMinZ = b.read_f32_le(off + 20);
+                let cMaxZ = b.read_f32_le(off + 24);
+                chunks.push({
+                    "id": cid, "cx": cx, "cz": cz,
+                    "minX": cMinX, "maxX": cMaxX, "minZ": cMinZ, "maxZ": cMaxZ,
+                    "meshId": -1, "loaded": jhooth, "tried": jhooth
+                });
+                off = off + 28;
+            }
+
+            for ni in 0..roadNodeCount {
+                let nx = b.read_f32_le(off);
+                let ny = b.read_f32_le(off + 4);
+                let nz = b.read_f32_le(off + 8);
+                let nf = b.read_u32_le(off + 12);
+                roadNodes.push({"x": nx, "y": ny, "z": nz, "flags": nf, "adj": []});
+                off = off + 16;
+            }
+
+            for ei in 0..roadEdgeCount {
+                let nodeA = b.read_u32_le(off);
+                let nodeB = b.read_u32_le(off + 4);
+                let elen = b.read_f32_le(off + 8);
+                let ehw = b.read_f32_le(off + 12);
+                roadEdges.push({"a": nodeA, "b": nodeB, "len": elen, "hw": ehw});
+                if (nodeA < roadNodeCount && nodeB < roadNodeCount) {
+                    roadNodes[nodeA]["adj"].push({"to": nodeB, "len": elen, "hw": ehw});
+                    roadNodes[nodeB]["adj"].push({"to": nodeA, "len": elen, "hw": ehw});
+                }
+                off = off + 16;
+            }
+
+            for ri in 0..roadRectCount {
+                let rMinX = b.read_f32_le(off);
+                let rMinZ = b.read_f32_le(off + 4);
+                let rMaxX = b.read_f32_le(off + 8);
+                let rMaxZ = b.read_f32_le(off + 12);
+                let ry = b.read_f32_le(off + 16);
+                let rhw = b.read_f32_le(off + 20);
+                let isRamp = jhooth;
+                let yMinX = ry;
+                let yMaxX = ry;
+
+                if (ry > 0.3 && ry < 5.9 && ri < roadNodeCount) {
+                    let rn = roadNodes[ri];
+                    let adj = rn["adj"];
+                    for ai in 0..adj.length() {
+                        let nbNode = roadNodes[adj[ai]["to"]];
+                        if (nbNode["x"] < rn["x"] - 1.0) { yMinX = nbNode["y"]; }
+                        else if (nbNode["x"] > rn["x"] + 1.0) { yMaxX = nbNode["y"]; }
+                    }
+                    if (math.abs(yMaxX - yMinX) > 0.5) {
+                        isRamp = sach;
+                    }
+                }
+
+                roadRects.push({
+                    "minX": rMinX, "minZ": rMinZ, "maxX": rMaxX, "maxZ": rMaxZ,
+                    "y": ry, "hw": rhw,
+                    "yMinX": yMinX, "yMaxX": yMaxX, "isRamp": isRamp
+                });
+                off = off + 24;
+            }
+
+            for bi in 0..bldgCount {
+                let bx0 = b.read_f32_le(off);
+                let by0 = b.read_f32_le(off + 4);
+                let bz0 = b.read_f32_le(off + 8);
+                let bx1 = b.read_f32_le(off + 12);
+                let bh = b.read_f32_le(off + 16);
+                let bz1 = b.read_f32_le(off + 20);
+                let bKind = b.read_u32_le(off + 24);
+                buildings.push({
+                    "x0": bx0, "y0": by0, "z0": bz0,
+                    "x1": bx1, "h": bh, "z1": bz1,
+                    "kind": bKind, "solid": sach
+                });
+                off = off + 28;
+            }
+
+            let kindCounts = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            for li in 0..landmarkCount {
+                let lk = b.read_u32_le(off);
+                let lx = b.read_f32_le(off + 4);
+                let ly = b.read_f32_le(off + 8);
+                let lz = b.read_f32_le(off + 12);
+                let lr = b.read_f32_le(off + 16);
+                let subIdx = (lk < 10) ? kindCounts[lk] : 0;
+                if (lk < 10) { kindCounts[lk] = subIdx + 1; }
+                landmarkList.push({
+                    "idx": li,
+                    "kind": lk,
+                    "kindName": landmarkKindToName(lk),
+                    "name": landmarkDisplayName(lk, subIdx),
+                    "x": lx, "y": ly, "z": lz, "r": lr
+                });
+                off = off + 20;
+            }
+
+            for pi in 0..parkedCarCount {
+                let pModel = b.read_u32_le(off);
+                let px = b.read_f32_le(off + 4);
+                let py = b.read_f32_le(off + 8);
+                let pz = b.read_f32_le(off + 12);
+                let pyaw = b.read_f32_le(off + 16);
+                let pflags = b.read_u32_le(off + 20);
+                parkedSpawns.push({
+                    "modelIdx": pModel,
+                    "x": px, "y": py, "z": pz,
+                    "yaw": pyaw, "flags": pflags,
+                    "activeId": -1
+                });
+                off = off + 24;
+            }
+
+            for wi in 0..waterRectCount {
+                let wMinX = b.read_f32_le(off);
+                let wMinZ = b.read_f32_le(off + 4);
+                let wMaxX = b.read_f32_le(off + 8);
+                let wMaxZ = b.read_f32_le(off + 12);
+                let wY = b.read_f32_le(off + 16);
+                waterRects.push({
+                    "minX": wMinX, "minZ": wMinZ, "maxX": wMaxX, "maxZ": wMaxZ, "waterY": wY
+                });
+                off = off + 20;
+            }
+        }
+    }
+
+    let gridW = math.max(1, math.floor((maxX - minX) / CELL_SIZE) + 1);
+    let gridH = math.max(1, math.floor((maxZ - minZ) / CELL_SIZE) + 1);
+    let bldgBuckets = [];
+    let roadBuckets = [];
+    for bk in 0..(gridW * gridH) {
+        bldgBuckets.push([]);
+        roadBuckets.push([]);
+    }
+
+    let landmarks = {};
+    let seenKinds = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for li2 in 0..landmarkList.length() {
+        let lm = landmarkList[li2];
+        let k = lm["kind"];
+        let kn = lm["kindName"];
+        let sub = (k < 10) ? seenKinds[k] : 0;
+        if (k < 10) { seenKinds[k] = sub + 1; }
+        if (!landmarks.has(kn)) { landmarks[kn] = lm; }
+        landmarks[kn + string(sub + 1)] = lm;
+        if (k == LM_POLICE) {
+            if (!landmarks.has("policehq")) { landmarks["policehq"] = lm; }
+            landmarks["police" + string(sub + 1)] = lm;
+        } else if (k == LM_HOSPITAL) {
+            if (!landmarks.has("hospital")) { landmarks["hospital"] = lm; }
+            landmarks["hospital" + string(sub + 1)] = lm;
+        } else if (k == LM_STADIUM) {
+            landmarks["stadium"] = lm;
+        } else if (k == LM_BUSINESS) {
+            landmarks["biz" + string(sub + 1)] = lm;
+        } else if (k == LM_GAS) {
+            landmarks["gas" + string(sub + 1)] = lm;
+        } else if (k == LM_SPRAY) {
+            landmarks["spray" + string(sub + 1)] = lm;
+        }
+    }
+
+    let cityObj = {
+        "minX": minX, "maxX": maxX, "minZ": minZ, "maxZ": maxZ,
+        "bounds": {"minX": minX, "maxX": maxX, "minZ": minZ, "maxZ": maxZ},
+        "gridW": gridW, "gridH": gridH,
+        "chunks": chunks,
+        "roadNodes": roadNodes,
+        "roadEdges": roadEdges,
+        "roadRects": roadRects,
+        "buildings": buildings,
+        "bldgBuckets": bldgBuckets,
+        "roadBuckets": roadBuckets,
+        "landmarkList": landmarkList,
+        "landmarks": landmarks,
+        "parkedSpawns": parkedSpawns,
+        "waterRects": waterRects
+    };
+
+    for bi in 0..buildings.length() {
+        let bld = buildings[bi];
+        let gx0 = gridCellX(cityObj, bld["x0"]);
+        let gx1 = gridCellX(cityObj, bld["x1"]);
+        let gz0 = gridCellZ(cityObj, bld["z0"]);
+        let gz1 = gridCellZ(cityObj, bld["z1"]);
+        for gx in gx0..(gx1 + 1) {
+            for gz in gz0..(gz1 + 1) {
+                bldgBuckets[bucketKey(cityObj, gx, gz)].push(bld);
+            }
+        }
+    }
+
+    for ri in 0..roadRects.length() {
+        let rr = roadRects[ri];
+        let gx0 = gridCellX(cityObj, rr["minX"] - 2.0);
+        let gx1 = gridCellX(cityObj, rr["maxX"] + 2.0);
+        let gz0 = gridCellZ(cityObj, rr["minZ"] - 2.0);
+        let gz1 = gridCellZ(cityObj, rr["maxZ"] + 2.0);
+        for gx in gx0..(gx1 + 1) {
+            for gz in gz0..(gz1 + 1) {
+                roadBuckets[bucketKey(cityObj, gx, gz)].push({"idx": ri, "rect": rr});
+            }
+        }
+    }
+
+    return cityObj;
+}
+
+fn getGroundHeightAndSlope(cityObj, x, z, curY) {
+    let gx = gridCellX(cityObj, x);
+    let gz = gridCellZ(cityObj, z);
+    let rList = cityObj["roadBuckets"][bucketKey(cityObj, gx, gz)];
+    for i in 0..rList.length() {
+        let entry = rList[i];
+        let r = entry["rect"];
+        if (x >= r["minX"] && x <= r["maxX"] && z >= r["minZ"] && z <= r["maxZ"]) {
+            if (r["isRamp"]) {
+                let spanX = math.max(0.01, r["maxX"] - r["minX"]);
+                let t = math.clamp((x - r["minX"]) / spanX, 0.0, 1.0);
+                let y = r["yMinX"] + (r["yMaxX"] - r["yMinX"]) * t;
+                let slopeX = (r["yMaxX"] - r["yMinX"]) / spanX;
+                return {
+                    "y": y,
+                    "slopeX": slopeX,
+                    "slopeZ": 0.0,
+                    "pitch": math.atan2(math.abs(r["yMaxX"] - r["yMinX"]), spanX),
+                    "rampId": entry["idx"],
+                    "onRoad": sach,
+                    "inWater": jhooth
+                };
+            }
+            return {
+                "y": r["y"],
+                "slopeX": 0.0,
+                "slopeZ": 0.0,
+                "pitch": 0.0,
+                "rampId": -1,
+                "onRoad": sach,
+                "inWater": jhooth
+            };
+        }
+    }
+
+    let wrs = cityObj["waterRects"];
+    for wi in 0..wrs.length() {
+        let wr = wrs[wi];
+        if (x >= wr["minX"] && x <= wr["maxX"] && z >= wr["minZ"] && z <= wr["maxZ"]) {
+            return {"y": wr["waterY"], "slopeX": 0.0, "slopeZ": 0.0, "pitch": 0.0, "rampId": -1, "onRoad": jhooth, "inWater": sach};
+        }
+    }
+
+    return {"y": 0.10, "slopeX": 0.0, "slopeZ": 0.0, "pitch": 0.0, "rampId": -1, "onRoad": jhooth, "inWater": jhooth};
+}
+
+fn resolveCircleCollision(cityObj, x, z, radius, entityY) {
+    let minX = cityObj["minX"] + radius + 2.0;
+    let maxX = cityObj["maxX"] - radius - 2.0;
+    let minZ = cityObj["minZ"] + radius + 2.0;
+    let maxZ = cityObj["maxZ"] - radius - 2.0;
+
+    let curX = math.clamp(x, minX, maxX);
+    let curZ = math.clamp(z, minZ, maxZ);
+    let hit = (curX != x) || (curZ != z);
+    let hitNx = 0.0;
+    let hitNz = 0.0;
+    if (curX != x) { hitNx = (curX > x) ? 1.0 : -1.0; }
+    if (curZ != z) { hitNz = (curZ > z) ? 1.0 : -1.0; }
+
+    let cgx = gridCellX(cityObj, curX);
+    let cgz = gridCellZ(cityObj, curZ);
+    let gw = cityObj["gridW"];
+    let gh = cityObj["gridH"];
+    let bBuckets = cityObj["bldgBuckets"];
+
+    for ox in -1..2 {
+        let gx = cgx + ox;
+        if (gx < 0 || gx >= gw) { continue; }
+        for oz in -1..2 {
+            let gz = cgz + oz;
+            if (gz < 0 || gz >= gh) { continue; }
+            let lst = bBuckets[bucketKey(cityObj, gx, gz)];
+            for bi in 0..lst.length() {
+                let b = lst[bi];
+                if (!b["solid"]) { continue; }
+                if (entityY != nalla) {
+                    if (entityY > b["h"] - 0.25 || entityY + 1.8 < b["y0"]) { continue; }
+                }
+                let cx = math.clamp(curX, b["x0"], b["x1"]);
+                let cz = math.clamp(curZ, b["z0"], b["z1"]);
+                let dx = curX - cx;
+                let dz = curZ - cz;
+                let d2 = dx * dx + dz * dz;
+                if (d2 < radius * radius) {
+                    hit = sach;
+                    if (d2 > 0.0001) {
+                        let d = math.sqrt(d2);
+                        let push = radius - d;
+                        let nx = dx / d;
+                        let nz = dz / d;
+                        curX = curX + nx * push;
+                        curZ = curZ + nz * push;
+                        hitNx = nx;
+                        hitNz = nz;
+                    } else {
+                        let dl = curX - b["x0"];
+                        let dr = b["x1"] - curX;
+                        let dt = curZ - b["z0"];
+                        let db = b["z1"] - curZ;
+                        let m = math.min(math.min(dl, dr), math.min(dt, db));
+                        if (m == dl) { curX = b["x0"] - radius; hitNx = -1.0; hitNz = 0.0; }
+                        else if (m == dr) { curX = b["x1"] + radius; hitNx = 1.0; hitNz = 0.0; }
+                        else if (m == dt) { curZ = b["z0"] - radius; hitNx = 0.0; hitNz = -1.0; }
+                        else { curZ = b["z1"] + radius; hitNx = 0.0; hitNz = 1.0; }
+                    }
+                }
+            }
+        }
+    }
+    return {"x": curX, "z": curZ, "hit": hit, "nx": hitNx, "nz": hitNz};
+}
+
+fn raycastCity(cityObj, ox, oy, oz, dx, dy, dz, maxDist) {
+    let steps = math.floor(maxDist / 1.5);
+    let stepD = 1.5;
+    let bBuckets = cityObj["bldgBuckets"];
+    for s in 1..steps {
+        let dist = s * stepD;
+        let px = ox + dx * dist;
+        let py = oy + dy * dist;
+        let pz = oz + dz * dist;
+        if (py <= 0.10) { return {"hit": sach, "dist": dist, "x": px, "y": 0.10, "z": pz}; }
+        let gx = gridCellX(cityObj, px);
+        let gz = gridCellZ(cityObj, pz);
+        let lst = bBuckets[bucketKey(cityObj, gx, gz)];
+        for i in 0..lst.length() {
+            let b = lst[i];
+            if (px >= b["x0"] && px <= b["x1"] && pz >= b["z0"] && pz <= b["z1"] && py >= b["y0"] && py <= b["h"]) {
+                return {"hit": sach, "dist": dist, "x": px, "y": py, "z": pz};
+            }
+        }
+    }
+    return {"hit": jhooth, "dist": maxDist, "x": ox + dx * maxDist, "y": oy + dy * maxDist, "z": oz + dz * maxDist};
+}

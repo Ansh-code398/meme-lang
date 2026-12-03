@@ -1,0 +1,389 @@
+// apps/memecity/src/police.meme
+// 1-5 Star Naka Bandi Wanted Escalation, 80 m/s Cruiser Pursuit, 9.5 m/s Officer Sprint & KEM Ambulance Dispatch
+
+import "math";
+import "./city.meme" as city;
+import "./vehicles.meme" as vehicles;
+import "./combat.meme" as combat;
+import "./gps.meme" as gps;
+
+let COP_SPRINT_SPD = 9.5;
+let COP_PURSUER_MAX_SPD = 80.0;
+
+fn createPoliceState() {
+    return {
+        "stars": 0,
+        "heat": 0.0,
+        "evadeTimer": 0.0,
+        "maxEvade": 16.0,
+        "seen": jhooth,
+        "lastX": 0.0,
+        "lastZ": 0.0,
+        "officers": [],
+        "nextOffId": 1,
+        "spikes": [],
+        "spawnCd": 0.0,
+        "chopper": {"active": jhooth, "x": 0.0, "y": 38.0, "z": 0.0, "yaw": 0.0, "rotor": 0.0, "spotX": 0.0, "spotZ": 0.0},
+        "ambulance": {"carId": -1, "targetCorpseId": -1, "route": [], "routeIdx": 0, "state": "idle", "treatTimer": 0.0, "travelTimer": 0.0, "cooldown": 0.0}
+    };
+}
+
+fn starsFromHeat(heat) {
+    if (heat >= 520.0) { return 5; }
+    if (heat >= 330.0) { return 4; }
+    if (heat >= 185.0) { return 3; }
+    if (heat >= 80.0)  { return 2; }
+    if (heat >= 24.0)  { return 1; }
+    return 0;
+}
+
+fn addHeat(pol, amount, reason, fxEvents) {
+    let prevStars = pol["stars"];
+    pol["heat"] = math.min(650.0, pol["heat"] + amount);
+    let nxt = starsFromHeat(pol["heat"]);
+    pol["stars"] = nxt;
+    pol["seen"] = sach;
+    if (nxt > 0) {
+        pol["maxEvade"] = 14.0 + nxt * 6.5;
+        pol["evadeTimer"] = pol["maxEvade"];
+    }
+    if (nxt > prevStars && fxEvents != nalla) {
+        fxEvents.push({"kind": "toast", "msg": "NAKA BANDI " + string(nxt) + " STAR: " + reason});
+    }
+}
+
+fn clearWanted(pol, vehMgr) {
+    pol["stars"] = 0;
+    pol["heat"] = 0.0;
+    pol["seen"] = jhooth;
+    pol["evadeTimer"] = 0.0;
+    pol["spikes"] = [];
+    pol["chopper"]["active"] = jhooth;
+    let cars = vehMgr["cars"];
+    for i in 0..cars.length() {
+        let c = cars[i];
+        if (c["driver"] == "cop") {
+            c["siren"] = jhooth;
+            c["driver"] = "npc";
+        }
+    }
+}
+
+fn spawnOfficer(pol, isSwat, x, y, z, inCarId) {
+    let oid = pol["nextOffId"];
+    pol["nextOffId"] = oid + 1;
+    return {
+        "id": oid,
+        "swat": isSwat,
+        "x": x, "y": y, "z": z,
+        "yaw": 0.0,
+        "walkPhase": 0.0,
+        "hp": isSwat ? 115.0 : 70.0,
+        "carId": inCarId,
+        "fireCd": 0.9,
+        "dead": jhooth
+    };
+}
+
+fn stepPoliceSystem(pol, pl, vehMgr, cityObj, dt, fxEvents) {
+    if (pol["stars"] <= 0) {
+        if (pol["heat"] > 0.0) { pol["heat"] = math.max(0.0, pol["heat"] - 4.0 * dt); }
+        return;
+    }
+
+    let stars = pol["stars"];
+    let cars = vehMgr["cars"];
+    let targetCopUnits = stars * 2;
+
+    // Filter dead officers (fallen bodies now persist in pedMgr["corpses"]) & out-of-range active cops
+    let keepOff = [];
+    let copCarCount = 0;
+    for i in 0..cars.length() {
+        if (cars[i]["driver"] == "cop" && !cars[i]["exploded"]) { copCarCount = copCarCount + 1; }
+    }
+    for oi in 0..pol["officers"].length() {
+        let off = pol["officers"][oi];
+        if (off["dead"]) { continue; }
+        let d2 = (off["x"] - pl["x"]) * (off["x"] - pl["x"]) + (off["z"] - pl["z"]) * (off["z"] - pl["z"]);
+        if (d2 < 250.0 * 250.0) { keepOff.push(off); }
+    }
+    pol["officers"] = keepOff;
+
+    // Spawn pursuing Cruisers / SWAT Vans on connected road nodes
+    pol["spawnCd"] = pol["spawnCd"] - dt;
+    if (pol["spawnCd"] <= 0.0 && pol["officers"].length() < targetCopUnits) {
+        if (cars.length() >= 36) {
+            vehicles.reclaimFarthestParkedCar(vehMgr, cityObj, pl["x"], pl["z"]);
+        }
+        if (cars.length() < 42) {
+            pol["spawnCd"] = math.max(1.8, 5.2 - stars * 0.65);
+            let id = vehMgr["nextId"];
+            vehMgr["nextId"] = id + 1;
+            let spSpot = vehicles.findSpawnRoadSpot(cityObj, id * 89 + stars * 17, pl["x"], pl["z"], 70.0, 125.0);
+            let cType = (stars >= 4 && copCarCount % 2 == 1) ? vehicles.VTYPE_SWAT : vehicles.VTYPE_POLICE;
+            let copCar = vehicles.spawnVehicleEx(id, cType, vehicles.modelIdxForVType(cType, id), spSpot["x"], spSpot["y"], spSpot["z"], spSpot["yaw"], "cop", -1);
+            copCar["siren"] = sach;
+            copCar["speed"] = 18.0;
+            cars.push(copCar);
+            pol["officers"].push(spawnOfficer(pol, stars >= 4, spSpot["x"], spSpot["y"], spSpot["z"], copCar["id"]));
+
+            if (stars >= 3 && pol["spikes"].length() < 3 && pl["inCarId"] >= 0) {
+                let pCar = vehicles.findVehicleById(cars, pl["inCarId"]);
+                if (pCar != nalla && pCar["speed"] > 10.0) {
+                    let sx = pCar["x"] + math.sin(pCar["yaw"]) * 62.0;
+                    let sz = pCar["z"] + math.cos(pCar["yaw"]) * 62.0;
+                    let sNode = city.nearestRoadNode(cityObj, sx, sz);
+                    let rnd = cityObj["roadNodes"][sNode];
+                    pol["spikes"].push({"x": rnd["x"], "y": rnd["y"], "z": rnd["z"], "yaw": pCar["yaw"], "ttl": 22.0});
+                    fxEvents.push({"kind": "toast", "msg": "Roadblock & Spike Strip ahead!"});
+                }
+            }
+        }
+    }
+
+    // Update Spike Strips
+    let keepSpikes = [];
+    let pCarNow = (pl["inCarId"] >= 0) ? vehicles.findVehicleById(cars, pl["inCarId"]) : nalla;
+    for si in 0..pol["spikes"].length() {
+        let sk = pol["spikes"][si];
+        sk["ttl"] = sk["ttl"] - dt;
+        if (sk["ttl"] <= 0.0) { continue; }
+        if (pCarNow != nalla && !pCarNow["flatTires"]) {
+            let dx = pCarNow["x"] - sk["x"];
+            let dz = pCarNow["z"] - sk["z"];
+            if (dx * dx + dz * dz < 3.6 * 3.6 && math.abs(pCarNow["y"] - sk["y"]) < 2.2) {
+                pCarNow["flatTires"] = sach;
+                fxEvents.push({"kind": "spark", "x": pCarNow["x"], "y": pCarNow["y"] + 0.4, "z": pCarNow["z"]});
+                fxEvents.push({"kind": "toast", "msg": "Tires punctured by Spike Strip!"});
+                continue;
+            }
+        }
+        keepSpikes.push(sk);
+    }
+    pol["spikes"] = keepSpikes;
+
+    // 5★ Helicopter Pursuit
+    let ch = pol["chopper"];
+    if (stars >= 5) {
+        ch["active"] = sach;
+        let orbAng = ch["rotor"] * 0.08;
+        let tx = pl["x"] + math.cos(orbAng) * 28.0;
+        let tz = pl["z"] + math.sin(orbAng) * 28.0;
+        ch["x"] = ch["x"] + (tx - ch["x"]) * math.min(1.0, dt * 1.4);
+        ch["z"] = ch["z"] + (tz - ch["z"]) * math.min(1.0, dt * 1.4);
+        ch["yaw"] = math.atan2(pl["x"] - ch["x"], pl["z"] - ch["z"]);
+        ch["rotor"] = ch["rotor"] + dt * 18.0;
+        ch["spotX"] = pl["x"] + math.sin(ch["rotor"] * 0.14) * 3.0;
+        ch["spotZ"] = pl["z"] + math.cos(ch["rotor"] * 0.14) * 3.0;
+    } else {
+        ch["active"] = jhooth;
+    }
+
+    // Line-of-Sight & Officer Combat / Arrest Check
+    let anySeeing = jhooth;
+    let closestCopDist = 999.0;
+
+    for oi in 0..pol["officers"].length() {
+        let off = pol["officers"][oi];
+        if (off["dead"]) { continue; }
+
+        let cCar = (off["carId"] >= 0) ? vehicles.findVehicleById(cars, off["carId"]) : nalla;
+        if (cCar != nalla && !cCar["exploded"]) {
+            off["x"] = cCar["x"];
+            off["y"] = cCar["y"];
+            off["z"] = cCar["z"];
+            let dxC = pl["x"] - cCar["x"];
+            let dzC = pl["z"] - cCar["z"];
+            let dC = math.sqrt(dxC * dxC + dzC * dzC);
+            if (dC < closestCopDist) { closestCopDist = dC; }
+            if (dC < 72.0) { anySeeing = sach; }
+            let pSpd = (pCarNow != nalla) ? math.abs(pCarNow["speed"]) : 0.0;
+            if (dC < 13.0 && pSpd < 4.5 && math.abs(cCar["speed"]) < 9.0) {
+                off["carId"] = -1;
+                off["x"] = cCar["x"] + 2.0;
+                off["y"] = cCar["y"];
+                cCar["speed"] = 0.0;
+            }
+        } else {
+            off["carId"] = -1;
+            let dx = pl["x"] - off["x"];
+            let dz = pl["z"] - off["z"];
+            let d = math.sqrt(dx * dx + dz * dz);
+            if (d < closestCopDist) { closestCopDist = d; }
+            if (d < 64.0) { anySeeing = sach; }
+            if (d > 2.2 && d < 95.0) {
+                let spdO = off["swat"] ? COP_SPRINT_SPD : 9.5;
+                off["yaw"] = math.atan2(dx, dz);
+                let colO = city.resolveCircleCollision(cityObj, off["x"] + (dx / d) * spdO * dt, off["z"] + (dz / d) * spdO * dt, 0.4, off["y"]);
+                off["x"] = colO["x"];
+                off["z"] = colO["z"];
+                off["y"] = city.getGroundHeightAndSlope(cityObj, off["x"], off["z"], off["y"])["y"];
+                off["walkPhase"] = off["walkPhase"] + dt * spdO * 1.4;
+            }
+            off["fireCd"] = off["fireCd"] - dt;
+            if (d < 42.0 && off["fireCd"] <= 0.0 && !pl["wasted"] && !pl["busted"]) {
+                off["fireCd"] = off["swat"] ? 0.45 : (1.35 - stars * 0.12);
+                let dmgC = off["swat"] ? 7.5 : (4.5 + stars * 0.8);
+                combat.damagePlayer(pl, dmgC, fxEvents);
+                fxEvents.push({"kind": "gun_cop", "x": off["x"], "y": off["y"] + 1.3, "z": off["z"]});
+            }
+        }
+    }
+
+    if (ch["active"]) { anySeeing = sach; }
+
+    if (anySeeing) {
+        pol["seen"] = sach;
+        pol["lastX"] = pl["x"];
+        pol["lastZ"] = pl["z"];
+        pol["evadeTimer"] = pol["maxEvade"];
+    } else {
+        pol["seen"] = jhooth;
+        pol["evadeTimer"] = pol["evadeTimer"] - dt;
+        if (pol["evadeTimer"] <= 0.0) {
+            clearWanted(pol, vehMgr);
+            fxEvents.push({"kind": "toast", "msg": "Evaded the Police!"});
+            return;
+        }
+    }
+
+    let playerSpeed = (pCarNow != nalla) ? math.abs(pCarNow["speed"]) : 0.0;
+    if (closestCopDist < 4.2 && (pl["inCarId"] < 0 || playerSpeed < 2.6) && !pl["wasted"] && !pl["busted"]) {
+        pl["bustedMeter"] = pl["bustedMeter"] + dt * 0.45;
+        if (pl["bustedMeter"] >= 1.0) {
+            pl["busted"] = sach;
+            pl["respawnTimer"] = 2.6;
+            pl["inCarId"] = -1;
+        }
+    } else {
+        pl["bustedMeter"] = math.max(0.0, pl["bustedMeter"] - dt * 0.6);
+    }
+}
+
+fn stepAmbulanceDispatch(pol, pedMgr, vehMgr, cityObj, gpsObj, pl, dt, fxEvents) {
+    let amb = pol["ambulance"];
+    if (amb["cooldown"] > 0.0) {
+        amb["cooldown"] = math.max(0.0, amb["cooldown"] - dt);
+    }
+
+    let corpses = pedMgr["corpses"];
+    let cars = vehMgr["cars"];
+
+    // Strictly cap at 1 active KEM Ambulance via state machine + cooldown
+    if (amb["state"] == "idle") {
+        if (amb["cooldown"] > 0.0 || corpses.length() <= 0) { return; }
+        if (cars.length() >= 36) {
+            vehicles.reclaimFarthestParkedCar(vehMgr, cityObj, pl["x"], pl["z"]);
+        }
+        if (cars.length() >= 42) { return; }
+
+        let targetIdx = -1;
+        let bestD2 = 999999999.0;
+        for ci in 0..corpses.length() {
+            let cp = corpses[ci];
+            if (cp["treated"]) { continue; }
+            let dx = cp["x"] - pl["x"];
+            let dz = cp["z"] - pl["z"];
+            let d2 = dx * dx + dz * dz;
+            if (d2 < bestD2) {
+                bestD2 = d2;
+                targetIdx = ci;
+            }
+        }
+        if (targetIdx < 0) { return; }
+
+        let tgtCp = corpses[targetIdx];
+        let hosp = city.findNearestLandmark(cityObj, "hospital_a", tgtCp["x"], tgtCp["z"]);
+        if (hosp == nalla) { return; }
+
+        let hNode = gps.findNearestRoadNode(cityObj, hosp["x"], hosp["z"]);
+        let cNode = gps.findNearestRoadNode(cityObj, tgtCp["x"], tgtCp["z"]);
+        let route = gps.astarShortestPath(gpsObj, cityObj, hNode, cNode);
+        let nodes = cityObj["roadNodes"];
+        let sx = (hNode >= 0 && hNode < nodes.length()) ? nodes[hNode]["x"] : hosp["x"];
+        let sy = (hNode >= 0 && hNode < nodes.length()) ? nodes[hNode]["y"] : hosp["y"];
+        let sz = (hNode >= 0 && hNode < nodes.length()) ? nodes[hNode]["z"] : hosp["z"];
+
+        let ambId = vehMgr["nextId"];
+        vehMgr["nextId"] = ambId + 1;
+        let ambCar = vehicles.spawnVehicleEx(ambId, vehicles.VTYPE_AMBULANCE, 15, sx, sy, sz, 0.0, "ambulance", -1);
+        ambCar["siren"] = sach;
+        cars.push(ambCar);
+
+        amb["carId"] = ambId;
+        amb["targetCorpseId"] = tgtCp["id"];
+        tgtCp["claimedByAmb"] = ambId;
+        amb["route"] = route;
+        amb["routeIdx"] = 0;
+        amb["state"] = "enroute";
+        amb["travelTimer"] = 24.0;
+        amb["treatTimer"] = 2.5;
+        return;
+    }
+
+    let ambCar = vehicles.findVehicleById(cars, amb["carId"]);
+    if (ambCar == nalla || ambCar["exploded"] || ambCar["driver"] != "ambulance") {
+        amb["state"] = "idle";
+        amb["carId"] = -1;
+        amb["targetCorpseId"] = -1;
+        amb["cooldown"] = 8.0;
+        return;
+    }
+
+    if (amb["state"] == "enroute") {
+        amb["travelTimer"] = amb["travelTimer"] - dt;
+        let tgtCp = combat.findCorpseById(pedMgr, amb["targetCorpseId"]);
+        if (tgtCp == nalla || tgtCp["treated"]) {
+            ambCar["driver"] = "npc";
+            ambCar["siren"] = jhooth;
+            amb["state"] = "idle";
+            amb["carId"] = -1;
+            amb["targetCorpseId"] = -1;
+            amb["cooldown"] = 6.0;
+            return;
+        }
+
+        let nodes = cityObj["roadNodes"];
+        let route = amb["route"];
+        let tx = tgtCp["x"];
+        let tz = tgtCp["z"];
+        if (amb["routeIdx"] < route.length()) {
+            let rn = nodes[route[amb["routeIdx"]]];
+            tx = rn["x"];
+            tz = rn["z"];
+            let rdx = tx - ambCar["x"];
+            let rdz = tz - ambCar["z"];
+            if (rdx * rdx + rdz * rdz < 14.0 * 14.0) {
+                amb["routeIdx"] = amb["routeIdx"] + 1;
+            }
+        }
+
+        let aiA = vehicles.driveAiTowards(ambCar, tx, tz, 34.0, cars, dt);
+        vehicles.stepSingleVehicle(ambCar, cityObj, aiA["steer"], aiA["gas"], aiA["brake"], jhooth, jhooth, dt, fxEvents);
+
+        let dxC = tgtCp["x"] - ambCar["x"];
+        let dzC = tgtCp["z"] - ambCar["z"];
+        if (dxC * dxC + dzC * dzC < 12.0 * 12.0 || amb["travelTimer"] <= 0.0) {
+            amb["state"] = "treating";
+            amb["treatTimer"] = 2.4;
+        }
+    } else if (amb["state"] == "treating") {
+        vehicles.stepSingleVehicle(ambCar, cityObj, 0.0, 0.0, 1.0, jhooth, jhooth, dt, fxEvents);
+        amb["treatTimer"] = amb["treatTimer"] - dt;
+        if (amb["treatTimer"] <= 0.0) {
+            let treatedCp = combat.findCorpseById(pedMgr, amb["targetCorpseId"]);
+            if (treatedCp != nalla) {
+                treatedCp["treated"] = sach;
+                if (fxEvents != nalla) {
+                    fxEvents.push({"kind": "toast", "msg": "KEM Ambulance treated casualty!"});
+                }
+            }
+            ambCar["driver"] = "npc";
+            ambCar["siren"] = jhooth;
+            amb["state"] = "idle";
+            amb["carId"] = -1;
+            amb["targetCorpseId"] = -1;
+            amb["cooldown"] = 8.0;
+        }
+    }
+}

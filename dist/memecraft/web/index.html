@@ -33,23 +33,34 @@
       if (!Ctx) return null;
       if (!window.__memeAudioCtx) window.__memeAudioCtx = new Ctx();
       const ctx = window.__memeAudioCtx;
+      const flushQueued = () => {
+        try {
+          if (ctx.state === "running" && !window.__memeAudioPrimed) {
+            window.__memeAudioPrimed = true;
+            const b = ctx.createBuffer(1, 1, ctx.sampleRate || 22050);
+            const s = ctx.createBufferSource();
+            s.buffer = b;
+            s.connect(ctx.destination);
+            s.start(0);
+          }
+          if (ctx.state === "running" && window.__memeAudioQueue && window.__memeAudioQueue.length > 0) {
+            const q = window.__memeAudioQueue;
+            window.__memeAudioQueue = [];
+            while (q.length > 0) { try { q.shift()(); } catch (_) {} }
+          }
+        } catch (_) {}
+      };
       if (ctx && ctx.state === "suspended" && ctx.resume) {
         const p = ctx.resume();
-        if (p && typeof p.catch === "function") p.catch(() => {});
-      }
-      if (ctx && ctx.state === "running" && !window.__memeAudioPrimed) {
-        window.__memeAudioPrimed = true;
-        try {
-          const b = ctx.createBuffer(1, 1, ctx.sampleRate || 22050);
-          const s = ctx.createBufferSource();
-          s.buffer = b;
-          s.connect(ctx.destination);
-          s.start(0);
-        } catch (_) {}
+        if (p && typeof p.then === "function") p.then(flushQueued).catch(() => {});
+      } else {
+        flushQueued();
       }
       return ctx;
     } catch (_) { return null; }
   };
+  window.addEventListener("pointerdown", () => { if (window.__memeUnlockAudio) window.__memeUnlockAudio(); }, true);
+  window.addEventListener("keydown", () => { if (window.__memeUnlockAudio) window.__memeUnlockAudio(); }, true);
   let gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: true, preserveDrawingBuffer: true, powerPreference: "high-performance" });
   let ctx2d = gl ? null : canvas.getContext("2d");
   let glProg = null, atlasTex = null, vbo = null, ibo = null, lastAtlasVer = 0;
@@ -503,7 +514,7 @@
 
   window.Module = {
     locateFile(path) {
-      return path + (path.endsWith(".wasm") ? "?v=8be0e66" : "");
+      return path + (path.endsWith(".wasm") ? "?v=c4ee3eb9" : "");
     },
     onRuntimeInitialized() {
       Mod = window.Module;
@@ -566,7 +577,7 @@
   };
 
   const s = document.createElement("script");
-  s.src = "memecraft.js?v=8be0e66";
+  s.src = "memecraft.js?v=c4ee3eb9";
   document.body.appendChild(s);
 
   const pt = (e) => {

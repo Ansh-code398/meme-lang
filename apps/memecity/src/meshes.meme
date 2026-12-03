@@ -1,0 +1,194 @@
+// apps/memecity/src/meshes.meme
+// Baked Blender .m3d Vehicle Mesh Loader + Lightweight FX, Articulated Ped, Pickup & Blood Decal Meshes
+
+import "egui";
+import "math";
+import "./textures.meme" as textures;
+
+let VEH_MODEL_NAMES = [
+    "car_a", "car_b", "car_c", "car_d", "car_e",
+    "car_f", "car_g", "car_h", "car_i", "car_j",
+    "jeep_a", "jeep_b", "jeep_c", "jeep_d", "jeep_e", "jeep_f", "jeep_g",
+    "truck", "tractor_a", "tractor_b"
+];
+
+fn packColor(r, g, b, a) {
+    return (r & 255) | ((g & 255) << 8) | ((b & 255) << 16) | ((a & 255) << 24);
+}
+
+fn pushVert(vb, x, y, z, u, v, col) {
+    vb.push_f32_le(x);
+    vb.push_f32_le(y);
+    vb.push_f32_le(z);
+    vb.push_f32_le(u);
+    vb.push_f32_le(v);
+    vb.push_u32_le(col);
+}
+
+fn emitQuadXYZ(vb, ib, x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3, tile, c0, c1, c2, c3, flipQuad) {
+    let base = math.floor(vb.length() / 24);
+    let col = tile % 16;
+    let row = math.floor(tile / 16);
+    let u0 = col * 0.0625 + 0.002;
+    let v0 = row * 0.0625 + 0.002;
+    let u1 = (col + 1) * 0.0625 - 0.002;
+    let v1 = (row + 1) * 0.0625 - 0.002;
+
+    pushVert(vb, x0, y0, z0, u0, v0, c0);
+    pushVert(vb, x1, y1, z1, u1, v0, c1);
+    pushVert(vb, x2, y2, z2, u1, v1, c2);
+    pushVert(vb, x3, y3, z3, u0, v1, c3);
+
+    if (flipQuad) {
+        ib.push_u32_le(base + 1); ib.push_u32_le(base + 2); ib.push_u32_le(base + 3);
+        ib.push_u32_le(base + 1); ib.push_u32_le(base + 3); ib.push_u32_le(base + 0);
+    } else {
+        ib.push_u32_le(base + 0); ib.push_u32_le(base + 1); ib.push_u32_le(base + 2);
+        ib.push_u32_le(base + 0); ib.push_u32_le(base + 2); ib.push_u32_le(base + 3);
+    }
+}
+
+fn emitBox(vb, ib, x0, y0, z0, x1, y1, z1, tile, r, g, b, a) {
+    let cTop = packColor(r, g, b, a);
+    let cZ   = packColor(math.floor(r * 0.88), math.floor(g * 0.88), math.floor(b * 0.88), a);
+    let cX   = packColor(math.floor(r * 0.78), math.floor(g * 0.78), math.floor(b * 0.78), a);
+    let cBot = packColor(math.floor(r * 0.56), math.floor(g * 0.56), math.floor(b * 0.56), a);
+
+    // +Y Top
+    emitQuadXYZ(vb, ib, x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0, tile, cTop, cTop, cTop, cTop, jhooth);
+    // -Y Bot
+    emitQuadXYZ(vb, ib, x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1, tile, cBot, cBot, cBot, cBot, jhooth);
+    // +Z Front
+    emitQuadXYZ(vb, ib, x0, y1, z1, x1, y1, z1, x1, y0, z1, x0, y0, z1, tile, cZ, cZ, cZ, cZ, sach);
+    // -Z Back
+    emitQuadXYZ(vb, ib, x1, y1, z0, x0, y1, z0, x0, y0, z0, x1, y0, z0, tile, cZ, cZ, cZ, cZ, sach);
+    // +X Right
+    emitQuadXYZ(vb, ib, x1, y1, z1, x1, y1, z0, x1, y0, z0, x1, y0, z1, tile, cX, cX, cX, cX, sach);
+    // -X Left
+    emitQuadXYZ(vb, ib, x0, y1, z0, x0, y1, z1, x0, y0, z1, x0, y0, z0, tile, cX, cX, cX, cX, sach);
+}
+
+fn makeBoxMesh(sx, sy, sz, tile, r, g, b, a) {
+    let vb = bytes(0);
+    let ib = bytes(0);
+    emitBox(vb, ib, -sx * 0.5, 0.0, -sz * 0.5, sx * 0.5, sy, sz * 0.5, tile, r, g, b, a);
+    let mid = egui.gfxCreateMesh();
+    egui.gfxSetMesh(mid, vb, ib);
+    return mid;
+}
+
+fn makeCenteredBoxMesh(sx, sy, sz, tile, r, g, b, a) {
+    let vb = bytes(0);
+    let ib = bytes(0);
+    emitBox(vb, ib, -sx * 0.5, -sy * 0.5, -sz * 0.5, sx * 0.5, sy * 0.5, sz * 0.5, tile, r, g, b, a);
+    let mid = egui.gfxCreateMesh();
+    egui.gfxSetMesh(mid, vb, ib);
+    return mid;
+}
+
+fn buildSirenBarMesh(phaseA) {
+    let vb = bytes(0);
+    let ib = bytes(0);
+    let leftTile = phaseA ? textures.TILE_SIREN_R : textures.TILE_SIREN_B;
+    let rightTile = phaseA ? textures.TILE_SIREN_B : textures.TILE_SIREN_R;
+    emitBox(vb, ib, -0.62, 0.0, -0.16, 0.0, 0.18, 0.16, leftTile, 255, 255, 255, 255);
+    emitBox(vb, ib, 0.0, 0.0, -0.16, 0.62, 0.18, 0.16, rightTile, 255, 255, 255, 255);
+    let mid = egui.gfxCreateMesh();
+    egui.gfxSetMesh(mid, vb, ib);
+    return mid;
+}
+
+fn buildChopperBodyMesh() {
+    let vb = bytes(0);
+    let ib = bytes(0);
+    emitBox(vb, ib, -1.1, 0.4, -2.1, 1.1, 2.0, 2.2, textures.TILE_POLICE_HQ, 40, 52, 74, 255);
+    emitBox(vb, ib, -0.9, 0.6, 1.8, 0.9, 1.7, 2.7, textures.TILE_WINDSHIELD, 255, 255, 255, 255);
+    emitBox(vb, ib, -0.35, 1.0, -5.8, 0.35, 1.5, -2.1, textures.TILE_POLICE_HQ, 35, 45, 65, 255);
+    emitBox(vb, ib, -1.2, 0.0, -1.5, -1.0, 0.15, 1.6, textures.TILE_WAREHOUSE, 160, 165, 175, 255);
+    emitBox(vb, ib, 1.0, 0.0, -1.5, 1.2, 0.15, 1.6, textures.TILE_WAREHOUSE, 160, 165, 175, 255);
+    let mid = egui.gfxCreateMesh();
+    egui.gfxSetMesh(mid, vb, ib);
+    return mid;
+}
+
+fn buildSpotlightConeMesh() {
+    let vb = bytes(0);
+    let ib = bytes(0);
+    let c = packColor(235, 245, 255, 145);
+    emitQuadXYZ(vb, ib, -5.5, 0.08, -5.5, 5.5, 0.08, -5.5, 5.5, 0.08, 5.5, -5.5, 0.08, 5.5, textures.TILE_GLOW_RING, c, c, c, c, jhooth);
+    let mid = egui.gfxCreateMesh();
+    egui.gfxSetMesh(mid, vb, ib);
+    return mid;
+}
+
+fn buildBeaconRingMesh() {
+    let vb = bytes(0);
+    let ib = bytes(0);
+    let c = packColor(255, 215, 45, 210);
+    emitQuadXYZ(vb, ib, -2.6, 0.10, -2.6, 2.6, 0.10, -2.6, 2.6, 0.10, 2.6, -2.6, 0.10, 2.6, textures.TILE_GLOW_RING, c, c, c, c, jhooth);
+    emitBox(vb, ib, -0.22, 0.10, -0.22, 0.22, 11.0, 0.22, textures.TILE_HEADLIGHT, 255, 225, 90, 120);
+    let mid = egui.gfxCreateMesh();
+    egui.gfxSetMesh(mid, vb, ib);
+    return mid;
+}
+
+fn buildBloodDecalMesh() {
+    let vb = bytes(0);
+    let ib = bytes(0);
+    let c = packColor(168, 22, 28, 185);
+    emitQuadXYZ(vb, ib, -0.70, 0.03, -0.70, 0.70, 0.03, -0.70, 0.70, 0.03, 0.70, -0.70, 0.03, 0.70, textures.TILE_BLOOD_DECAL, c, c, c, c, jhooth);
+    let mid = egui.gfxCreateMesh();
+    egui.gfxSetMesh(mid, vb, ib);
+    return mid;
+}
+
+fn ensureVehMeshLoaded(bank, vi) {
+    let vehMeshes = bank["vehMeshes"];
+    let vehTried = bank["vehTried"];
+    if (vi < 0 || vi >= vehMeshes.length()) { return -1; }
+    if (vehTried[vi]) { return vehMeshes[vi]; }
+    vehTried[vi] = sach;
+    let mid = egui.gfxCreateMesh();
+    let ok = egui.gfxLoadM3d(mid, "vehicles/veh_" + VEH_MODEL_NAMES[vi] + ".m3d");
+    vehMeshes[vi] = ok ? mid : -1;
+    return vehMeshes[vi];
+}
+
+fn createMeshBank() {
+    let vehMeshes = [];
+    let vehTried = [];
+    for vi in 0..VEH_MODEL_NAMES.length() {
+        vehMeshes.push(-1);
+        vehTried.push(jhooth);
+    }
+
+    let bank = {
+        "vehMeshes": vehMeshes,
+        "vehTried": vehTried,
+        "sirenA": buildSirenBarMesh(sach),
+        "sirenB": buildSirenBarMesh(jhooth),
+        "chopperBody": buildChopperBodyMesh(),
+        "chopperRotor": makeBoxMesh(8.2, 0.10, 0.35, textures.TILE_WAREHOUSE, 195, 200, 210, 255),
+        "spotPool": buildSpotlightConeMesh(),
+        "beacon": buildBeaconRingMesh(),
+        "spikeStrip": makeBoxMesh(6.2, 0.18, 0.75, textures.TILE_RAMP, 240, 195, 40, 255),
+        "bloodDecal": buildBloodDecalMesh(),
+        "head": makeCenteredBoxMesh(0.42, 0.42, 0.42, textures.TILE_CAR_PAINT, 228, 184, 146, 255),
+        "torsoCiv": makeBoxMesh(0.52, 0.68, 0.30, textures.TILE_CAR_PAINT, 85, 165, 215, 255),
+        "torsoCop": makeBoxMesh(0.54, 0.68, 0.32, textures.TILE_POLICE_HQ, 38, 68, 142, 255),
+        "torsoSwat": makeBoxMesh(0.58, 0.72, 0.36, textures.TILE_WAREHOUSE, 36, 44, 58, 255),
+        "torsoPlayer": makeBoxMesh(0.54, 0.70, 0.32, textures.TILE_CAR_PAINT, 218, 72, 48, 255),
+        "leg": makeCenteredBoxMesh(0.20, 0.66, 0.22, textures.TILE_ASPHALT, 48, 56, 72, 255),
+        "arm": makeCenteredBoxMesh(0.18, 0.56, 0.18, textures.TILE_CAR_PAINT, 218, 174, 140, 255),
+        "tracer": makeCenteredBoxMesh(0.10, 0.10, 0.85, textures.TILE_HEADLIGHT, 255, 240, 115, 255),
+        "grenade": makeCenteredBoxMesh(0.24, 0.24, 0.24, textures.TILE_GRASS, 64, 98, 56, 255),
+        "boom": makeCenteredBoxMesh(1.0, 1.0, 1.0, textures.TILE_HEADLIGHT, 255, 145, 40, 215),
+        "smoke": makeCenteredBoxMesh(1.0, 1.0, 1.0, textures.TILE_SIDEWALK, 210, 215, 220, 165),
+        "cash": makeBoxMesh(0.45, 0.18, 0.28, textures.TILE_GRASS, 60, 210, 82, 255),
+        "health": makeBoxMesh(0.52, 0.38, 0.52, textures.TILE_HOSPITAL, 248, 248, 252, 255),
+        "armor": makeBoxMesh(0.52, 0.42, 0.52, textures.TILE_SIREN_B, 70, 155, 255, 255),
+        "weaponDrop": makeBoxMesh(0.58, 0.24, 0.32, textures.TILE_AMMU_SIGN, 235, 185, 65, 255)
+    };
+    ensureVehMeshLoaded(bank, 4);
+    return bank;
+}

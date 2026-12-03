@@ -1,0 +1,18 @@
+{
+  "name": "memecity",
+  "displayName": "MEME City",
+  "bundleId": "dev.memelang.memecity",
+  "version": "1.0.0",
+  "description": "MEME City (Mumbai Edition) — Open-World 3D Car Action, Naka Bandi Police Chases & Indian Meme Missions in Pure MEMElang",
+  "themeColor": "#1b2838",
+  "bgColor": "#090d16",
+  "scheme": "memecity",
+  "entry": "src/main.meme",
+  "output": "dist",
+  "webRenderer": "canvas",
+  "assets": ["assets"],
+  "permissions": {
+    "strict": false,
+    "common": ["storage", "sensors"]
+  }
+}

@@ -179,9 +179,20 @@ inline LinuxMat4 buildLinView(float cx, float cy, float cz, float yaw, float pit
     v.m[15] = 1.0f;
     return v;
 }
-inline LinuxMat4 buildLinModel(float mx, float my, float mz, float rotY, float scale) {
-    float c = std::cos(rotY), s = std::sin(rotY);
-    LinuxMat4 m{}; m.m[0] = c * scale; m.m[2] = -s * scale; m.m[5] = scale; m.m[8] = s * scale; m.m[10] = c * scale;
+inline LinuxMat4 buildLinModel(float mx, float my, float mz, float rotY, float scale, float rotX = 0.0f, float rotZ = 0.0f) {
+    float cx = std::cos(rotX), sx = std::sin(rotX);
+    float cy = std::cos(rotY), sy = std::sin(rotY);
+    float cz = std::cos(rotZ), sz = std::sin(rotZ);
+    LinuxMat4 m{};
+    m.m[0]  = (cy * cz + sy * sx * sz) * scale;
+    m.m[1]  = (cx * sz) * scale;
+    m.m[2]  = (-sy * cz + cy * sx * sz) * scale;
+    m.m[4]  = (-cy * sz + sy * sx * cz) * scale;
+    m.m[5]  = (cx * cz) * scale;
+    m.m[6]  = (sy * sz + cy * sx * cz) * scale;
+    m.m[8]  = (sy * cx) * scale;
+    m.m[9]  = (-sx) * scale;
+    m.m[10] = (cy * cx) * scale;
     m.m[12] = mx; m.m[13] = my; m.m[14] = mz; m.m[15] = 1.0f;
     return m;
 }
@@ -348,7 +359,7 @@ inline void rasterize3dSoftware(const std::vector<Gfx3dCameraPass> &passes,
                 const auto *inds = reinterpret_cast<const uint32_t *>(mit->second.indexBytes.data());
                 auto tit = textures.find(dc.texId);
                 const Gfx3dTextureData *tex = (tit != textures.end() && tit->second.width > 0 && tit->second.height > 0) ? &tit->second : nullptr;
-                LinuxMat4 mvp = mulLinMat4(vp, buildLinModel(dc.modelX, dc.modelY, dc.modelZ, dc.rotY, dc.scale));
+                LinuxMat4 mvp = mulLinMat4(vp, buildLinModel(dc.modelX, dc.modelY, dc.modelZ, dc.rotY, dc.scale, dc.rotX, dc.rotZ));
 
                 for (size_t i = 0; i + 2 < ic; i += 3) {
                     if (inds[i] >= vc || inds[i + 1] >= vc || inds[i + 2] >= vc) continue;
@@ -1043,7 +1054,7 @@ inline int runLinuxNativeApp(const std::string &title, UiSession &session, int w
                             if (dc.passMode != mode) continue;
                             auto mit = mesh3dCache.find(dc.meshId);
                             if (mit == mesh3dCache.end() || !mit->second.vbo || !mit->second.ibo || mit->second.indexCount == 0) continue;
-                            LinuxMat4 model = buildLinModel(dc.modelX, dc.modelY, dc.modelZ, dc.rotY, dc.scale);
+                            LinuxMat4 model = buildLinModel(dc.modelX, dc.modelY, dc.modelZ, dc.rotY, dc.scale, dc.rotX, dc.rotZ);
                             LinuxMat4 mvp = mulLinMat4(vp, model);
                             pGlUnifMat4(l3Mvp, 1, 0, mvp.m);
                             pGlUnifMat4(l3Model, 1, 0, model.m);

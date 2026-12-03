@@ -7178,6 +7178,19 @@ inline MemeValue build_native_module() {
         {"syncStorage", meme_fn([](const std::vector<MemeValue> &) { return MemeValue(MemeNative::syncStorage()); })}
     });
 
+    auto readAssetsFn = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        std::vector<uint8_t> buf;
+        if (!a.empty()) MemeNative::readAssetBytes(a[0].to_string(), buf);
+        return MemeValue(std::move(buf));
+    });
+    MemeValue assetsMod = make_map({
+        {"readBytes", readAssetsFn},
+        {"read_bytes", readAssetsFn},
+        {"exists", meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+            return MemeValue(a.empty() ? false : MemeNative::assetExists(a[0].to_string()));
+        })}
+    });
+
     return make_map({
         {"clipboard", clipboardMod},
         {"dialog", dialogMod},
@@ -7200,6 +7213,7 @@ inline MemeValue build_native_module() {
         {"location", locationMod},
         {"sensors", sensorsMod},
         {"window", windowMod},
+        {"assets", assetsMod},
         {"platform", build_platform_module()},
         {"permissions", build_permissions_module()},
         {"perms", build_permissions_module()}

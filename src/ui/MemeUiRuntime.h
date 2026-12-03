@@ -6,6 +6,7 @@
 #include "MemeUiPrimitives.h"
 #include "MemeUiLayout.h"
 #include "MemeEgui.h"
+#include "../platform/MemeNativeApis.h"
 #include <functional>
 #include <sstream>
 #include <string>
@@ -201,6 +202,68 @@ public:
         return gfxMeshes.erase(meshId) > 0;
     }
 
+    bool gfxLoadM3d(int meshId, const std::string &relPath) {
+        if (meshId <= 0) return false;
+        auto it = gfxMeshes.find(meshId);
+        if (it == gfxMeshes.end()) return false;
+        std::vector<uint8_t> raw;
+        if (!MemeNative::readAssetBytes(relPath, raw)) return false;
+        if (raw.size() < 12) return false;
+        if (raw[0] != 'M' || raw[1] != '3' || raw[2] != 'D' || raw[3] != '1') return false;
+        auto rdU32 = [&](size_t off) -> uint32_t {
+            return static_cast<uint32_t>(raw[off]) |
+                   (static_cast<uint32_t>(raw[off + 1]) << 8) |
+                   (static_cast<uint32_t>(raw[off + 2]) << 16) |
+                   (static_cast<uint32_t>(raw[off + 3]) << 24);
+        };
+        uint32_t vCount = rdU32(4);
+        uint32_t iCount = rdU32(8);
+        if ((iCount % 3u) != 0u) return false;
+        if (vCount == 0 && iCount > 0) return false;
+        uint64_t vBytes = static_cast<uint64_t>(vCount) * 24ULL;
+        uint64_t iBytes = static_cast<uint64_t>(iCount) * 4ULL;
+        if (static_cast<uint64_t>(raw.size()) != 12ULL + vBytes + iBytes) return false;
+        size_t idxBase = static_cast<size_t>(12ULL + vBytes);
+        for (uint32_t k = 0; k < iCount; ++k) {
+            uint32_t idx = rdU32(idxBase + static_cast<size_t>(k) * 4u);
+            if (idx >= vCount) return false;
+        }
+        it->second.vertexBytes.assign(raw.begin() + 12, raw.begin() + static_cast<ptrdiff_t>(idxBase));
+        it->second.indexBytes.assign(raw.begin() + static_cast<ptrdiff_t>(idxBase), raw.end());
+        it->second.version++;
+        return true;
+    }
+
+    int gfxLoadMtex(const std::string &relPath, int nearestOverride = -1) {
+        std::vector<uint8_t> raw;
+        if (!MemeNative::readAssetBytes(relPath, raw)) return -1;
+        if (raw.size() < 16) return -1;
+        if (raw[0] != 'M' || raw[1] != 'T' || raw[2] != 'E' || raw[3] != 'X') return -1;
+        auto rdU32 = [&](size_t off) -> uint32_t {
+            return static_cast<uint32_t>(raw[off]) |
+                   (static_cast<uint32_t>(raw[off + 1]) << 8) |
+                   (static_cast<uint32_t>(raw[off + 2]) << 16) |
+                   (static_cast<uint32_t>(raw[off + 3]) << 24);
+        };
+        uint32_t w = rdU32(4);
+        uint32_t h = rdU32(8);
+        uint32_t flags = rdU32(12);
+        if (w == 0 || h == 0 || w > 16384u || h > 16384u) return -1;
+        uint64_t pxBytes = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ULL;
+        if (static_cast<uint64_t>(raw.size()) != 16ULL + pxBytes) return -1;
+        bool nearest = (nearestOverride >= 0) ? (nearestOverride != 0) : ((flags & 1u) != 0u);
+        int id = nextGfxTexId++;
+        Gfx3dTextureData td;
+        td.id = id;
+        td.width = static_cast<int>(w);
+        td.height = static_cast<int>(h);
+        td.nearestFilter = nearest;
+        td.version = 1;
+        td.rgba.assign(raw.begin() + 16, raw.end());
+        gfxTextures[id] = std::move(td);
+        return id;
+    }
+
     void gfxBegin3D(float camX, float camY, float camZ, float yaw, float pitch,
                     float fovDeg, float nearZ, float farZ,
                     float skyR, float skyG, float skyB, float fogStart, float fogEnd) {
@@ -225,7 +288,7 @@ public:
         gfxPass.fogEnd = fogEnd;
     }
 
-    bool gfxDrawMesh(int meshId, int texId, float mx, float my, float mz, float rotY, float scale, int passMode) {
+    bool gfxDrawMesh(int meshId, int texId, float mx, float my, float mz, float rotY, float scale, int passMode, float rotX = 0.0f, float rotZ = 0.0f) {
         if (!gfxPass.active) return false;
         if (gfxMeshes.find(meshId) == gfxMeshes.end()) return false;
         Gfx3dDrawCmd cmd;
@@ -237,6 +300,8 @@ public:
         cmd.rotY = rotY;
         cmd.scale = scale;
         cmd.passMode = passMode;
+        cmd.rotX = rotX;
+        cmd.rotZ = rotZ;
         gfxPass.drawCmds.push_back(cmd);
         return true;
     }

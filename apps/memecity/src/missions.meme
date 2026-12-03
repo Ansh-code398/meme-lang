@@ -1,0 +1,462 @@
+// apps/memecity/src/missions.meme
+// 6 Real-Landmark Indian-Meme Story Missions, 4 Repeatable Side Missions & Dynamic Landmark Services
+
+import "math";
+import "./city.meme" as city;
+import "./vehicles.meme" as vehicles;
+import "./combat.meme" as combat;
+import "./police.meme" as police;
+
+fn createMissionState() {
+    return {
+        "storyIdx": 0,           // 0..5 (6 = campaign complete)
+        "activeType": "none",    // "none", "story", "taxi", "vigilante", "race", "courier"
+        "stage": 0,
+        "timer": 0.0,
+        "goalX": 0.0,
+        "goalZ": 0.0,
+        "goalR": 6.0,
+        "goalLabel": "",
+        "targets": [],
+        "checkpoints": [],
+        "cpIdx": 0,
+        "stats": {"storyDone": 0, "taxiDone": 0, "vigilanteDone": 0, "raceDone": 0, "courierDone": 0},
+        "banner": "",
+        "bannerSub": "",
+        "bannerTimer": 0.0
+    };
+}
+
+fn showBanner(ms, title, sub, dur) {
+    ms["banner"] = title;
+    ms["bannerSub"] = sub;
+    ms["bannerTimer"] = dur;
+}
+
+fn pickLandmark(cityObj, kindName, idx) {
+    let list = city.getLandmarksByKind(cityObj, kindName);
+    if (list.length() > 0) {
+        return list[idx % list.length()];
+    }
+    let lm = cityObj["landmarks"];
+    if (lm.has(kindName)) { return lm[kindName]; }
+    return {"x": -85.84, "y": 0.10, "z": 95.94, "r": 7.0, "name": "Mumbai Plaza"};
+}
+
+fn getStoryPoint(cityObj, storyIdx) {
+    if (storyIdx < 0 || storyIdx >= 6) { return nalla; }
+    if (storyIdx == 0) {
+        let l0 = pickLandmark(cityObj, "safehouse", 0);
+        return {"x": l0["x"], "z": l0["z"], "name": l0["name"], "title": "Utha Le Re Garage"};
+    }
+    if (storyIdx == 1) {
+        let l1 = pickLandmark(cityObj, "businesscenter", 2);
+        return {"x": l1["x"], "z": l1["z"], "name": l1["name"], "title": "25 Din Paisa Double"};
+    }
+    if (storyIdx == 2) {
+        let l2 = pickLandmark(cityObj, "gasstation", 2);
+        return {"x": l2["x"], "z": l2["z"], "name": l2["name"], "title": "Jhukega Nahi Hauler"};
+    }
+    if (storyIdx == 3) {
+        let l3 = pickLandmark(cityObj, "park", 0);
+        return {"x": l3["x"], "z": l3["z"], "name": l3["name"], "title": "Binod Midnight Drift"};
+    }
+    if (storyIdx == 4) {
+        let l4 = pickLandmark(cityObj, "policestation", 0);
+        return {"x": l4["x"], "z": l4["z"], "name": l4["name"], "title": "Chhoti Bacchi Rescue"};
+    }
+    let l5 = pickLandmark(cityObj, "bank", 0);
+    return {"x": l5["x"], "z": l5["z"], "name": l5["name"], "title": "Hera Pheri Vault Finale"};
+}
+
+fn startStoryMission(ms, pl, vehMgr, pedMgr, pol, cityObj, fxEvents) {
+    let idx = ms["storyIdx"];
+    if (idx >= 6) { return; }
+    ms["activeType"] = "story";
+    ms["stage"] = 0;
+    ms["targets"] = [];
+    ms["checkpoints"] = [];
+    ms["cpIdx"] = 0;
+
+    let sh = pickLandmark(cityObj, "safehouse", 0);
+    let pk0 = pickLandmark(cityObj, "park", 0);
+    let pk2 = pickLandmark(cityObj, "park", 2);
+    let gas1 = pickLandmark(cityObj, "gasstation", 1);
+    let gas2 = pickLandmark(cityObj, "gasstation", 2);
+    let biz0 = pickLandmark(cityObj, "businesscenter", 0);
+    let biz1 = pickLandmark(cityObj, "businesscenter", 1);
+    let biz2 = pickLandmark(cityObj, "businesscenter", 2);
+    let stad = pickLandmark(cityObj, "nationalstadium", 0);
+    let hosp0 = pickLandmark(cityObj, "hospital_a", 0);
+    let bankLm = pickLandmark(cityObj, "bank", 0);
+
+    if (idx == 0) {
+        // Utha Le Re Garage: Baburao needs his ride tested across real Mumbai landmarks & back
+        ms["checkpoints"] = [
+            {"x": pk0["x"], "z": pk0["z"]},
+            {"x": gas1["x"], "z": gas1["z"]},
+            {"x": biz2["x"], "z": biz2["z"]},
+            {"x": sh["x"], "z": sh["z"]}
+        ];
+        ms["goalX"] = ms["checkpoints"][0]["x"];
+        ms["goalZ"] = ms["checkpoints"][0]["z"];
+        ms["goalR"] = 10.0;
+        ms["timer"] = 135.0;
+        ms["goalLabel"] = "Drive through Park, Petrol Pump & Business Center (1/4)";
+        showBanner(ms, "UTHA LE RE GARAGE", "Baburao wants his ride tested across Mumbai!", 3.5);
+    } else if (idx == 1) {
+        // 25 Din Paisa Double: Smash 3 Chintu Scam Sedans near Business Centers
+        ms["timer"] = 160.0;
+        let anchors = [biz1, biz0, pk2];
+        for ci in 0..3 {
+            let vid = vehMgr["nextId"];
+            vehMgr["nextId"] = vid + 1;
+            let spSpot = vehicles.findSpawnRoadSpot(cityObj, vid * 37 + ci * 19, anchors[ci]["x"], anchors[ci]["z"], 8.0, 55.0);
+            let tc = vehicles.spawnVehicleEx(vid, vehicles.VTYPE_SEDAN, ci % 3, spSpot["x"], spSpot["y"], spSpot["z"], spSpot["yaw"], "mission", -1);
+            tc["speed"] = 12.0;
+            vehMgr["cars"].push(tc);
+            ms["targets"].push(vid);
+        }
+        let firstCar = vehicles.findVehicleById(vehMgr["cars"], ms["targets"][0]);
+        ms["goalX"] = (firstCar != nalla) ? firstCar["x"] : biz1["x"];
+        ms["goalZ"] = (firstCar != nalla) ? firstCar["z"] : biz1["z"];
+        ms["goalR"] = 8.0;
+        ms["goalLabel"] = "Wreck all 3 Anuradha Scam Sedans near Business Plaza!";
+        showBanner(ms, "25 DIN PAISA DOUBLE", "Shut down the Business Center scam convoy!", 3.5);
+    } else if (idx == 2) {
+        // Jhukega Nahi Hauler: Steal the Nhava Freighter Semi near East Petrol Pump and deliver to Shivaji Park
+        ms["timer"] = 170.0;
+        let vid2 = vehMgr["nextId"];
+        vehMgr["nextId"] = vid2 + 1;
+        let spTruck = vehicles.findSpawnRoadSpot(cityObj, vid2 * 29, gas2["x"], gas2["z"], 6.0, 42.0);
+        let semi = vehicles.spawnVehicleEx(vid2, vehicles.VTYPE_SEMI, 17, spTruck["x"], spTruck["y"], spTruck["z"], spTruck["yaw"], "none", -1);
+        vehMgr["cars"].push(semi);
+        ms["targets"].push(vid2);
+        ms["goalX"] = semi["x"];
+        ms["goalZ"] = semi["z"];
+        ms["goalR"] = 8.0;
+        ms["goalLabel"] = "Steal the parked Nhava Freighter Semi near Petrol Pump!";
+        showBanner(ms, "JHUKEGA NAHI HAULER", "Grab the Freight Hauler & haul cargo to Shivaji Park!", 3.5);
+    } else if (idx == 3) {
+        // Binod Midnight Drift: High-Speed Boulevard & Stadium Race!
+        ms["timer"] = 150.0;
+        ms["checkpoints"] = [
+            {"x": gas1["x"], "z": gas1["z"]},
+            {"x": biz2["x"], "z": biz2["z"]},
+            {"x": stad["x"], "z": stad["z"]},
+            {"x": pk2["x"], "z": pk2["z"]}
+        ];
+        for ri in 0..2 {
+            let rvid = vehMgr["nextId"];
+            vehMgr["nextId"] = rvid + 1;
+            let spRace = vehicles.findSpawnRoadSpot(cityObj, rvid * 41 + ri * 13, pk0["x"], pk0["z"], 10.0, 38.0);
+            let rType = (ri == 0) ? vehicles.VTYPE_SPORTS : vehicles.VTYPE_MUSCLE;
+            let rc = vehicles.spawnVehicleEx(rvid, rType, vehicles.modelIdxForVType(rType, rvid), spRace["x"], spRace["y"], spRace["z"], spRace["yaw"], "racer", -1);
+            rc["speed"] = 22.0;
+            vehMgr["cars"].push(rc);
+            ms["targets"].push(rvid);
+        }
+        ms["goalX"] = ms["checkpoints"][0]["x"];
+        ms["goalZ"] = ms["checkpoints"][0]["z"];
+        ms["goalR"] = 12.0;
+        ms["goalLabel"] = "Beat Binod's crew across Stadium Drift checkpoints (1/4)!";
+        showBanner(ms, "BINOD MIDNIGHT DRIFT", "Race through all 4 city checkpoints first!", 3.5);
+    } else if (idx == 4) {
+        // Chhoti Bacchi Rescue: 3★ Naka Bandi escape from Police Station to KEM Hospital
+        ms["timer"] = 150.0;
+        police.addHeat(pol, 200.0, "VIP Jailbreak", fxEvents);
+        ms["goalX"] = hosp0["x"];
+        ms["goalZ"] = hosp0["z"];
+        ms["goalR"] = 12.0;
+        ms["goalLabel"] = "Escape 3★ Police & reach KEM Hospital!";
+        showBanner(ms, "CHHOTI BACCHI RESCUE", "Naka Bandi alert! Extract VIP to KEM Hospital!", 3.8);
+    } else {
+        // Hera Pheri Vault Finale: Bank Heist -> Business Center -> Safehouse
+        ms["timer"] = 210.0;
+        police.addHeat(pol, 340.0, "Laxmi Vault Heist", fxEvents);
+        ms["checkpoints"] = [
+            {"x": biz0["x"], "z": biz0["z"]},
+            {"x": sh["x"], "z": sh["z"]}
+        ];
+        ms["goalX"] = ms["checkpoints"][0]["x"];
+        ms["goalZ"] = ms["checkpoints"][0]["z"];
+        ms["goalR"] = 11.0;
+        ms["goalLabel"] = "Break through 4★ Naka Bandi from Bank to Safehouse (1/2)!";
+        showBanner(ms, "HERA PHERI VAULT FINALE", "Escaping " + bankLm["name"] + " with Rs 10,000 Cr stash!", 4.0);
+    }
+    fxEvents.push({"kind": "mission_start"});
+}
+
+fn startTaxiSideMission(ms, pl, cityObj, fxEvents) {
+    if (ms["activeType"] != "none") { return; }
+    let sh = pickLandmark(cityObj, "safehouse", 0);
+    let pk0 = pickLandmark(cityObj, "park", 0);
+    let bank = pickLandmark(cityObj, "bank", 0);
+    let hosp1 = pickLandmark(cityObj, "hospital_a", 1);
+    let stad = pickLandmark(cityObj, "nationalstadium", 0);
+    let biz2 = pickLandmark(cityObj, "businesscenter", 2);
+
+    let spots = [
+        {"name": pk0["name"],  "px": pk0["x"],  "pz": pk0["z"],  "dx": bank["x"], "dz": bank["z"]},
+        {"name": biz2["name"], "px": biz2["x"], "pz": biz2["z"], "dx": stad["x"], "dz": stad["z"]},
+        {"name": hosp1["name"],"px": hosp1["x"],"pz": hosp1["z"],"dx": sh["x"],   "dz": sh["z"]},
+        {"name": bank["name"], "px": bank["x"], "pz": bank["z"], "dx": pk0["x"],  "dz": pk0["z"]}
+    ];
+    let pick = spots[ms["stats"]["taxiDone"] % spots.length()];
+    ms["activeType"] = "taxi";
+    ms["stage"] = 0;
+    ms["timer"] = 85.0;
+    ms["goalX"] = pick["px"];
+    ms["goalZ"] = pick["pz"];
+    ms["goalR"] = 9.0;
+    ms["checkpoints"] = [{"x": pick["dx"], "z": pick["dz"]}];
+    ms["goalLabel"] = "Pick up Savari (" + pick["name"] + ") for Meter Fare!";
+    showBanner(ms, "KAALI-PEELI FARE", "Pick up passenger before meter expires!", 3.0);
+    fxEvents.push({"kind": "mission_start"});
+}
+
+fn startVigilanteSideMission(ms, pl, vehMgr, cityObj, fxEvents) {
+    if (ms["activeType"] != "none") { return; }
+    let vid = vehMgr["nextId"];
+    vehMgr["nextId"] = vid + 1;
+    let spSpot = vehicles.findSpawnRoadSpot(cityObj, vid * 43 + 7, pl["x"], pl["z"], 85.0, 165.0);
+    let susp = vehicles.spawnVehicleEx(vid, vehicles.VTYPE_MUSCLE, vehicles.modelIdxForVType(vehicles.VTYPE_MUSCLE, vid), spSpot["x"], spSpot["y"], spSpot["z"], spSpot["yaw"], "mission", -1);
+    susp["speed"] = 24.0;
+    vehMgr["cars"].push(susp);
+    ms["activeType"] = "vigilante";
+    ms["stage"] = 0;
+    ms["timer"] = 100.0;
+    ms["targets"] = [vid];
+    ms["goalX"] = susp["x"];
+    ms["goalZ"] = susp["z"];
+    ms["goalR"] = 8.0;
+    ms["goalLabel"] = "Vigilante: Ram & Wreck Wanted Goonda Car!";
+    showBanner(ms, "MUMBAI VIGILANTE", "Stop the fleeing Goonda V8 before time runs out!", 3.0);
+    fxEvents.push({"kind": "mission_start"});
+}
+
+fn startRaceSideMission(ms, pl, vehMgr, cityObj, fxEvents) {
+    if (ms["activeType"] != "none") { return; }
+    if (pl["cash"] < 150) {
+        fxEvents.push({"kind": "toast", "msg": "Need $150 entry fee for Sea Link Race!"});
+        return;
+    }
+    pl["cash"] = pl["cash"] - 150;
+    let biz0 = pickLandmark(cityObj, "businesscenter", 0);
+    let pk2 = pickLandmark(cityObj, "park", 2);
+    let bank = pickLandmark(cityObj, "bank", 0);
+    let stad = pickLandmark(cityObj, "nationalstadium", 0);
+
+    ms["activeType"] = "race";
+    ms["stage"] = 0;
+    ms["timer"] = 110.0;
+    ms["checkpoints"] = [
+        {"x": biz0["x"], "z": biz0["z"]},
+        {"x": pk2["x"], "z": pk2["z"]},
+        {"x": bank["x"], "z": bank["z"]},
+        {"x": stad["x"], "z": stad["z"]}
+    ];
+    ms["cpIdx"] = 0;
+    ms["goalX"] = ms["checkpoints"][0]["x"];
+    ms["goalZ"] = ms["checkpoints"][0]["z"];
+    ms["goalR"] = 11.0;
+    ms["goalLabel"] = "Sea Link Street Race: Checkpoint 1/4!";
+    showBanner(ms, "SEA LINK SPRINT", "Win $750 prize — hit every glowing checkpoint!", 3.0);
+    fxEvents.push({"kind": "mission_start"});
+}
+
+fn startCourierSideMission(ms, cityObj, fxEvents) {
+    if (ms["activeType"] != "none") { return; }
+    let biz2 = pickLandmark(cityObj, "businesscenter", 2);
+    let hosp1 = pickLandmark(cityObj, "hospital_a", 1);
+    let bank = pickLandmark(cityObj, "bank", 0);
+
+    ms["activeType"] = "courier";
+    ms["stage"] = 0;
+    ms["timer"] = 110.0;
+    ms["checkpoints"] = [
+        {"x": biz2["x"], "z": biz2["z"]},
+        {"x": hosp1["x"], "z": hosp1["z"]},
+        {"x": bank["x"], "z": bank["z"]}
+    ];
+    ms["cpIdx"] = 0;
+    ms["goalX"] = ms["checkpoints"][0]["x"];
+    ms["goalZ"] = ms["checkpoints"][0]["z"];
+    ms["goalR"] = 9.0;
+    ms["goalLabel"] = "Dabbawala Express: Deliver Hot Tiffin 1/3!";
+    showBanner(ms, "DABBAWALA EXPRESS", "3 timed Mumbai tiffin drops — $450 payout!", 3.0);
+    fxEvents.push({"kind": "mission_start"});
+}
+
+fn failMission(ms, reason) {
+    ms["activeType"] = "none";
+    ms["targets"] = [];
+    ms["checkpoints"] = [];
+    ms["goalLabel"] = "";
+    showBanner(ms, "MISSION FAILED", reason, 3.4);
+}
+
+fn completeMission(ms, pl, pol, vehMgr, title, reward, fxEvents) {
+    pl["cash"] = pl["cash"] + reward;
+    let mType = ms["activeType"];
+    if (mType == "story") {
+        let sIdx = ms["storyIdx"];
+        if (sIdx == 0) { pl["owned"][combat.WEP_PISTOL] = sach; pl["ammo"][combat.WEP_PISTOL] = pl["ammo"][combat.WEP_PISTOL] + 40; pl["unlockedCars"][1] = sach; }
+        else if (sIdx == 1) { pl["owned"][combat.WEP_SMG] = sach; pl["ammo"][combat.WEP_SMG] = pl["ammo"][combat.WEP_SMG] + 90; pl["unlockedCars"][2] = sach; }
+        else if (sIdx == 2) { pl["unlockedCars"][3] = sach; }
+        else if (sIdx == 3) { pl["owned"][combat.WEP_SHOTGUN] = sach; pl["ammo"][combat.WEP_SHOTGUN] = pl["ammo"][combat.WEP_SHOTGUN] + 24; pl["unlockedCars"][4] = sach; }
+        else if (sIdx == 4) { pl["owned"][combat.WEP_GRENADE] = sach; pl["ammo"][combat.WEP_GRENADE] = pl["ammo"][combat.WEP_GRENADE] + 6; }
+        else if (sIdx == 5) { pl["unlockedCars"][5] = sach; }
+        ms["storyIdx"] = math.min(6, sIdx + 1);
+        ms["stats"]["storyDone"] = ms["stats"]["storyDone"] + 1;
+        police.clearWanted(pol, vehMgr);
+    } else if (mType == "taxi") {
+        ms["stats"]["taxiDone"] = ms["stats"]["taxiDone"] + 1;
+    } else if (mType == "vigilante") {
+        ms["stats"]["vigilanteDone"] = ms["stats"]["vigilanteDone"] + 1;
+    } else if (mType == "race") {
+        ms["stats"]["raceDone"] = ms["stats"]["raceDone"] + 1;
+    } else if (mType == "courier") {
+        ms["stats"]["courierDone"] = ms["stats"]["courierDone"] + 1;
+    }
+    ms["activeType"] = "none";
+    ms["targets"] = [];
+    ms["checkpoints"] = [];
+    ms["goalLabel"] = "";
+    showBanner(ms, title, "MISSION PASSED! +$" + string(reward), 4.0);
+    fxEvents.push({"kind": "mission_pass"});
+}
+
+fn stepMissionLogic(ms, pl, vehMgr, pol, cityObj, dt, fxEvents) {
+    if (ms["bannerTimer"] > 0.0) { ms["bannerTimer"] = ms["bannerTimer"] - dt; }
+    if (ms["activeType"] == "none") { return; }
+
+    if (pl["wasted"] || pl["busted"]) {
+        failMission(ms, pl["busted"] ? "Caught by Mumbai Police!" : "You were Wasted!");
+        return;
+    }
+
+    ms["timer"] = ms["timer"] - dt;
+    if (ms["timer"] <= 0.0) {
+        failMission(ms, "Time ran out!");
+        return;
+    }
+
+    let mType = ms["activeType"];
+    let dx = pl["x"] - ms["goalX"];
+    let dz = pl["z"] - ms["goalZ"];
+    let d2 = dx * dx + dz * dz;
+    let reached = (d2 <= ms["goalR"] * ms["goalR"]);
+
+    if (mType == "story") {
+        let sIdx = ms["storyIdx"];
+        if (sIdx == 0 || sIdx == 3 || sIdx == 5) {
+            if (reached) {
+                ms["cpIdx"] = ms["cpIdx"] + 1;
+                fxEvents.push({"kind": "pickup", "msg": "Checkpoint!"});
+                if (ms["cpIdx"] >= ms["checkpoints"].length()) {
+                    if (sIdx == 0) { completeMission(ms, pl, pol, vehMgr, "UTHA LE RE GARAGE", 500, fxEvents); }
+                    else if (sIdx == 3) { completeMission(ms, pl, pol, vehMgr, "BINOD MIDNIGHT DRIFT", 2800, fxEvents); }
+                    else { completeMission(ms, pl, pol, vehMgr, "HERA PHERI VAULT FINALE", 10000, fxEvents); }
+                } else {
+                    let nxt = ms["checkpoints"][ms["cpIdx"]];
+                    ms["goalX"] = nxt["x"]; ms["goalZ"] = nxt["z"];
+                    ms["goalLabel"] = "Next Checkpoint (" + string(ms["cpIdx"] + 1) + "/" + string(ms["checkpoints"].length()) + ")";
+                }
+            }
+        } else if (sIdx == 1) {
+            let alive = 0;
+            for ti in 0..ms["targets"].length() {
+                let c = vehicles.findVehicleById(vehMgr["cars"], ms["targets"][ti]);
+                if (c != nalla && !c["exploded"]) {
+                    alive = alive + 1;
+                    ms["goalX"] = c["x"]; ms["goalZ"] = c["z"];
+                }
+            }
+            ms["goalLabel"] = "Scam Sedans Left: " + string(alive);
+            if (alive == 0) {
+                if (ms["stage"] == 0) {
+                    ms["stage"] = 1;
+                    police.addHeat(pol, 90.0, "Business Plaza Sabotage", fxEvents);
+                    let sp = city.findNearestLandmark(cityObj, "spray", pl["x"], pl["z"]);
+                    if (sp != nalla) {
+                        ms["goalX"] = sp["x"]; ms["goalZ"] = sp["z"]; ms["goalR"] = 9.0;
+                    }
+                    ms["goalLabel"] = "Lose 2★ Police: Drive into Pay 'n' Spray!";
+                } else if (pol["stars"] == 0 || reached) {
+                    completeMission(ms, pl, pol, vehMgr, "25 DIN PAISA DOUBLE", 1200, fxEvents);
+                }
+            }
+        } else if (sIdx == 2) {
+            let semiId = ms["targets"][0];
+            let semi = vehicles.findVehicleById(vehMgr["cars"], semiId);
+            if (semi == nalla || semi["exploded"]) {
+                failMission(ms, "Freight Hauler was destroyed!");
+                return;
+            }
+            if (ms["stage"] == 0) {
+                ms["goalX"] = semi["x"]; ms["goalZ"] = semi["z"];
+                if (pl["inCarId"] == semiId) {
+                    ms["stage"] = 1;
+                    let pkDrop = pickLandmark(cityObj, "park", 0);
+                    ms["goalX"] = pkDrop["x"]; ms["goalZ"] = pkDrop["z"]; ms["goalR"] = 12.0;
+                    ms["goalLabel"] = "Drive the Hauler to " + pkDrop["name"] + "!";
+                }
+            } else if (pl["inCarId"] == semiId && reached) {
+                completeMission(ms, pl, pol, vehMgr, "JHUKEGA NAHI HAULER", 2000, fxEvents);
+            }
+        } else if (sIdx == 4) {
+            if (reached) {
+                completeMission(ms, pl, pol, vehMgr, "CHHOTI BACCHI RESCUE", 4000, fxEvents);
+            }
+        }
+    } else if (mType == "taxi") {
+        if (reached) {
+            if (ms["stage"] == 0) {
+                ms["stage"] = 1;
+                ms["goalX"] = ms["checkpoints"][0]["x"];
+                ms["goalZ"] = ms["checkpoints"][0]["z"];
+                ms["timer"] = ms["timer"] + 40.0;
+                ms["goalLabel"] = "Drop passenger at destination!";
+                fxEvents.push({"kind": "pickup", "msg": "Passenger Boarded!"});
+            } else {
+                completeMission(ms, pl, pol, vehMgr, "SAVARI DROPPED", 320, fxEvents);
+            }
+        }
+    } else if (mType == "vigilante") {
+        let tid = ms["targets"][0];
+        let tc = vehicles.findVehicleById(vehMgr["cars"], tid);
+        if (tc == nalla || tc["exploded"]) {
+            completeMission(ms, pl, pol, vehMgr, "GOONDA NEUTRALIZED", 600, fxEvents);
+        } else {
+            ms["goalX"] = tc["x"]; ms["goalZ"] = tc["z"];
+        }
+    } else if (mType == "race" || mType == "courier") {
+        if (reached) {
+            ms["cpIdx"] = ms["cpIdx"] + 1;
+            fxEvents.push({"kind": "pickup", "msg": "Checkpoint Cleared!"});
+            if (ms["cpIdx"] >= ms["checkpoints"].length()) {
+                if (mType == "race") { completeMission(ms, pl, pol, vehMgr, "SEA LINK CHAMPION", 750, fxEvents); }
+                else { completeMission(ms, pl, pol, vehMgr, "DABBAWALA MASTER", 450, fxEvents); }
+            } else {
+                let nxtC = ms["checkpoints"][ms["cpIdx"]];
+                ms["goalX"] = nxtC["x"]; ms["goalZ"] = nxtC["z"];
+            }
+        }
+    }
+}
+
+fn checkNearbyLandmark(cityObj, px, pz) {
+    let list = cityObj["landmarkList"];
+    for i in 0..list.length() {
+        let p = list[i];
+        let kn = p["kindName"];
+        if (kn != "spray" && kn != "ammu" && kn != "safehouse" && kn != "gasstation") { continue; }
+        let dx = px - p["x"];
+        let dz = pz - p["z"];
+        if (dx * dx + dz * dz < p["r"] * p["r"]) {
+            return {"kind": kn, "name": p["name"], "x": p["x"], "z": p["z"]};
+        }
+    }
+    return nalla;
+}

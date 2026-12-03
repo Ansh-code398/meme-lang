@@ -1,0 +1,293 @@
+// apps/memecity/src/gps.meme
+// Street-Network Binary Min-Heap A* GPS Navigation, 100m Minimap Spatial Grid & Waypoint Lifecycle
+
+import "math";
+import "./city.meme" as city;
+
+let MAP_CELL_SIZE = 100.0;
+
+fn gpsMakeList() {
+    return [];
+}
+
+fn mapCellKey(gx, gz) {
+    return gx * 1000 + gz;
+}
+
+fn buildMapGrid(cityObj) {
+    let roadCells = {};
+    let bldgCells = {};
+
+    let rRects = cityObj["roadRects"];
+    for ri in 0..rRects.length() {
+        let rr = rRects[ri];
+        let gx0 = math.floor(rr["minX"] / MAP_CELL_SIZE);
+        let gx1 = math.floor(rr["maxX"] / MAP_CELL_SIZE);
+        let gz0 = math.floor(rr["minZ"] / MAP_CELL_SIZE);
+        let gz1 = math.floor(rr["maxZ"] / MAP_CELL_SIZE);
+        for gx in gx0..(gx1 + 1) {
+            for gz in gz0..(gz1 + 1) {
+                let k = mapCellKey(gx, gz);
+                if (!roadCells.has(k)) { roadCells[k] = []; }
+                roadCells[k].push(rr);
+            }
+        }
+    }
+
+    let bldgs = cityObj["buildings"];
+    for bi in 0..bldgs.length() {
+        let b = bldgs[bi];
+        let gx0 = math.floor(b["x0"] / MAP_CELL_SIZE);
+        let gx1 = math.floor(b["x1"] / MAP_CELL_SIZE);
+        let gz0 = math.floor(b["z0"] / MAP_CELL_SIZE);
+        let gz1 = math.floor(b["z1"] / MAP_CELL_SIZE);
+        for gx in gx0..(gx1 + 1) {
+            for gz in gz0..(gz1 + 1) {
+                let k = mapCellKey(gx, gz);
+                if (!bldgCells.has(k)) { bldgCells[k] = []; }
+                bldgCells[k].push(b);
+            }
+        }
+    }
+
+    return {"roadCells": roadCells, "bldgCells": bldgCells};
+}
+
+fn createGpsState(cityObj) {
+    return {
+        "mapGrid": buildMapGrid(cityObj),
+        "waypointActive": jhooth,
+        "waypointX": 0.0,
+        "waypointZ": 0.0,
+        "waypointLabel": "",
+        "activeGoalX": 0.0,
+        "activeGoalZ": 0.0,
+        "hasActiveGoal": jhooth,
+        "cachedStart": -1,
+        "cachedGoal": -1,
+        "routeNodes": gpsMakeList(),
+        "routeDist": 0.0
+    };
+}
+
+fn findNearestRoadNode(cityObj, x, z) {
+    return city.nearestRoadNode(cityObj, x, z);
+}
+
+fn heapPush(heap, fScore, nodeIdx) {
+    heap.push([fScore, nodeIdx]);
+    let idx = heap.length() - 1;
+    while (idx > 0) {
+        let p = math.floor((idx - 1) / 2);
+        if (heap[p][0] <= heap[idx][0]) { break; }
+        let tmp = heap[p];
+        heap[p] = heap[idx];
+        heap[idx] = tmp;
+        idx = p;
+    }
+}
+
+fn heapPop(heap) {
+    let top = heap[0];
+    let last = heap.length() - 1;
+    if (last > 0) {
+        heap[0] = heap[last];
+    }
+    heap.pop();
+    let n = heap.length();
+    let idx = 0;
+    while (sach) {
+        let l = idx * 2 + 1;
+        let r = idx * 2 + 2;
+        let sm = idx;
+        if (l < n && heap[l][0] < heap[sm][0]) { sm = l; }
+        if (r < n && heap[r][0] < heap[sm][0]) { sm = r; }
+        if (sm == idx) { break; }
+        let tmp = heap[idx];
+        heap[idx] = heap[sm];
+        heap[sm] = tmp;
+        idx = sm;
+    }
+    return top;
+}
+
+fn astarShortestPath(gpsObj, cityObj, startNode, goalNode) {
+    let nodes = cityObj["roadNodes"];
+    let nCount = nodes.length();
+    if (nCount <= 0 || startNode < 0 || startNode >= nCount || goalNode < 0 || goalNode >= nCount) {
+        return [];
+    }
+    if (startNode == goalNode) {
+        return [startNode];
+    }
+
+    let gScore = [];
+    let parent = [];
+    let closed = [];
+    let inf = 999999999.0;
+    for i in 0..nCount {
+        gScore.push(inf);
+        parent.push(-1);
+        closed.push(jhooth);
+    }
+
+    let gx = nodes[goalNode]["x"];
+    let gz = nodes[goalNode]["z"];
+    gScore[startNode] = 0.0;
+
+    let openHeap = gpsMakeList();
+    let h0 = math.sqrt((nodes[startNode]["x"] - gx) * (nodes[startNode]["x"] - gx) + (nodes[startNode]["z"] - gz) * (nodes[startNode]["z"] - gz));
+    heapPush(openHeap, h0, startNode);
+
+    let found = jhooth;
+    while (openHeap.length() > 0) {
+        let curPair = heapPop(openHeap);
+        let u = curPair[1];
+        if (closed[u]) { continue; }
+        if (u == goalNode) {
+            found = sach;
+            break;
+        }
+        closed[u] = sach;
+
+        let adj = nodes[u]["adj"];
+        for ai in 0..adj.length() {
+            let edge = adj[ai];
+            let v = edge["to"];
+            if (closed[v]) { continue; }
+            let candG = gScore[u] + edge["len"];
+            if (candG < gScore[v]) {
+                gScore[v] = candG;
+                parent[v] = u;
+                let hv = math.sqrt((nodes[v]["x"] - gx) * (nodes[v]["x"] - gx) + (nodes[v]["z"] - gz) * (nodes[v]["z"] - gz));
+                heapPush(openHeap, candG + hv, v);
+            }
+        }
+    }
+
+    if (!found) {
+        return [startNode, goalNode];
+    }
+
+    let rev = [];
+    let cur = goalNode;
+    while (cur >= 0) {
+        rev.push(cur);
+        if (cur == startNode) { break; }
+        cur = parent[cur];
+    }
+    let path = [];
+    let rLen = rev.length();
+    for ri in 0..rLen {
+        path.push(rev[rLen - 1 - ri]);
+    }
+    return path;
+}
+
+fn setWaypoint(gpsObj, wx, wz, label) {
+    gpsObj["waypointActive"] = sach;
+    gpsObj["waypointX"] = wx;
+    gpsObj["waypointZ"] = wz;
+    gpsObj["waypointLabel"] = label;
+    gpsObj["cachedGoal"] = -1;
+}
+
+fn clearWaypoint(gpsObj) {
+    gpsObj["waypointActive"] = jhooth;
+    gpsObj["waypointLabel"] = "";
+    gpsObj["cachedStart"] = -1;
+    gpsObj["cachedGoal"] = -1;
+    gpsObj["routeNodes"] = gpsMakeList();
+    gpsObj["routeDist"] = 0.0;
+}
+
+fn computeRouteDist(cityObj, px, pz, routeNodes, goalX, goalZ) {
+    let nodes = cityObj["roadNodes"];
+    let rLen = routeNodes.length();
+    if (rLen <= 0 || nodes.length() <= 0) {
+        return math.max(0.0, math.sqrt((goalX - px) * (goalX - px) + (goalZ - pz) * (goalZ - pz)));
+    }
+    let first = nodes[routeNodes[0]];
+    let total = math.sqrt((first["x"] - px) * (first["x"] - px) + (first["z"] - pz) * (first["z"] - pz));
+    for i in 0..(rLen - 1) {
+        let a = nodes[routeNodes[i]];
+        let b = nodes[routeNodes[i + 1]];
+        total = total + math.sqrt((b["x"] - a["x"]) * (b["x"] - a["x"]) + (b["z"] - a["z"]) * (b["z"] - a["z"]));
+    }
+    let last = nodes[routeNodes[rLen - 1]];
+    total = total + math.sqrt((goalX - last["x"]) * (goalX - last["x"]) + (goalZ - last["z"]) * (goalZ - last["z"]));
+    return math.max(0.0, total);
+}
+
+fn updateGpsNavigation(gpsObj, cityObj, pl, ms, storyPt, fxEvents) {
+    if (gpsObj["waypointActive"]) {
+        let wdx = pl["x"] - gpsObj["waypointX"];
+        let wdz = pl["z"] - gpsObj["waypointZ"];
+        if (wdx * wdx + wdz * wdz <= 14.0 * 14.0) {
+            clearWaypoint(gpsObj);
+            if (fxEvents != nalla) {
+                fxEvents.push({"kind": "toast", "msg": "GPS Waypoint Reached!"});
+            }
+        }
+    }
+
+    let hasGoal = jhooth;
+    let gx = 0.0;
+    let gz = 0.0;
+
+    if (gpsObj["waypointActive"]) {
+        hasGoal = sach;
+        gx = gpsObj["waypointX"];
+        gz = gpsObj["waypointZ"];
+    } else if (ms["activeType"] != "none") {
+        hasGoal = sach;
+        gx = ms["goalX"];
+        gz = ms["goalZ"];
+    } else if (ms["storyIdx"] < 6 && storyPt != nalla) {
+        hasGoal = sach;
+        gx = storyPt["x"];
+        gz = storyPt["z"];
+    }
+
+    gpsObj["hasActiveGoal"] = hasGoal;
+    gpsObj["activeGoalX"] = gx;
+    gpsObj["activeGoalZ"] = gz;
+
+    if (!hasGoal) {
+        gpsObj["routeNodes"] = gpsMakeList();
+        gpsObj["routeDist"] = 0.0;
+        gpsObj["cachedStart"] = -1;
+        gpsObj["cachedGoal"] = -1;
+        return;
+    }
+
+    let sNode = findNearestRoadNode(cityObj, pl["x"], pl["z"]);
+    let gNode = findNearestRoadNode(cityObj, gx, gz);
+
+    if (sNode != gpsObj["cachedStart"] || gNode != gpsObj["cachedGoal"]) {
+        let rNodes = gpsObj["routeNodes"];
+        let advanced = jhooth;
+        if (gNode == gpsObj["cachedGoal"] && rNodes.length() >= 2) {
+            let maxCheck = math.min(3, rNodes.length());
+            for ri in 1..maxCheck {
+                if (rNodes[ri] == sNode) {
+                    let sliced = gpsMakeList();
+                    for si in ri..rNodes.length() {
+                        sliced.push(rNodes[si]);
+                    }
+                    gpsObj["routeNodes"] = sliced;
+                    gpsObj["cachedStart"] = sNode;
+                    advanced = sach;
+                    break;
+                }
+            }
+        }
+        if (!advanced) {
+            gpsObj["routeNodes"] = astarShortestPath(gpsObj, cityObj, sNode, gNode);
+            gpsObj["cachedStart"] = sNode;
+            gpsObj["cachedGoal"] = gNode;
+        }
+    }
+
+    gpsObj["routeDist"] = computeRouteDist(cityObj, pl["x"], pl["z"], gpsObj["routeNodes"], gx, gz);
+}

@@ -1,0 +1,153 @@
+// apps/memecity/src/textures.meme
+// Pre-baked Blender UV Color Atlas Loader + Fast Compact 256x256 FX/Ped/Decal Atlas
+
+import "egui";
+import "math";
+
+let TILE_ASPHALT = 0;
+let TILE_ROAD_NS = 1;
+let TILE_ROAD_EW = 2;
+let TILE_CROSSWALK = 3;
+let TILE_SIDEWALK = 4;
+let TILE_GRASS = 5;
+let TILE_SAND = 6;
+let TILE_WATER = 7;
+let TILE_HIGHWAY = 8;
+let TILE_DOCK_WOOD = 9;
+let TILE_RAMP = 10;
+let TILE_SKYSCRAPER = 11;
+let TILE_APARTMENT = 12;
+let TILE_VILLA = 13;
+let TILE_WAREHOUSE = 14;
+let TILE_NEON_SIGN = 15;
+let TILE_SPRAY_SIGN = 16;
+let TILE_AMMU_SIGN = 17;
+let TILE_POLICE_HQ = 18;
+let TILE_HOSPITAL = 19;
+let TILE_CAR_PAINT = 20;
+let TILE_WINDSHIELD = 21;
+let TILE_WHEEL_0 = 22;
+let TILE_WHEEL_1 = 23;
+let TILE_HEADLIGHT = 24;
+let TILE_TAILLIGHT = 25;
+let TILE_SIREN_R = 26;
+let TILE_SIREN_B = 27;
+let TILE_FOLIAGE = 28;
+let TILE_TRUNK = 29;
+let TILE_CRATE = 30;
+let TILE_GLOW_RING = 31;
+let TILE_BLOOD_DECAL = 32;
+
+fn hash2(x, y, s) {
+    let h = (x * 374761393 + y * 668265263 + s * 1442695041) & 2147483647;
+    h = ((h ^ (h >> 13)) * 1274126177) & 2147483647;
+    return (h & 255) / 255.0;
+}
+
+fn setPx128(buf, x, y, r, g, b, a) {
+    let idx = (y * 128 + x) * 4;
+    buf[idx]     = math.clamp(math.floor(r), 0, 255);
+    buf[idx + 1] = math.clamp(math.floor(g), 0, 255);
+    buf[idx + 2] = math.clamp(math.floor(b), 0, 255);
+    buf[idx + 3] = math.clamp(math.floor(a), 0, 255);
+}
+
+fn loadCityTexture() {
+    return egui.gfxLoadMtex("color_1024x1024.mtex", 1);
+}
+
+fn buildFxAtlas() {
+    let buf = bytes(128 * 128 * 4);
+    let usedTiles = [
+        TILE_ASPHALT,
+        TILE_SIDEWALK,
+        TILE_GRASS,
+        TILE_RAMP,
+        TILE_WAREHOUSE,
+        TILE_AMMU_SIGN,
+        TILE_POLICE_HQ,
+        TILE_HOSPITAL,
+        TILE_CAR_PAINT,
+        TILE_WINDSHIELD,
+        TILE_HEADLIGHT,
+        TILE_SIREN_R,
+        TILE_SIREN_B,
+        TILE_GLOW_RING,
+        TILE_BLOOD_DECAL
+    ];
+
+    for ui in 0..usedTiles.length() {
+        let tile = usedTiles[ui];
+        let tx = (tile % 16) * 8;
+        let ty = math.floor(tile / 16) * 8;
+
+        for py in 0..8 {
+            for px in 0..8 {
+                let n = hash2(px, py, tile + 17) - 0.5;
+                let r = 220.0; let g = 220.0; let b = 220.0; let a = 255.0;
+
+                if (tile == TILE_ASPHALT) {
+                    let v = 44.0 + n * 10.0;
+                    r = v; g = v + 2.0; b = v + 5.0;
+                } else if (tile == TILE_SIDEWALK) {
+                    let seam = ((px % 4 == 0) || (py % 4 == 0)) ? -14.0 : 0.0;
+                    let v = 144.0 + n * 10.0 + seam;
+                    r = v + 4.0; g = v + 1.0; b = v - 4.0;
+                } else if (tile == TILE_GRASS) {
+                    r = 52.0 + n * 16.0; g = 132.0 + n * 22.0; b = 52.0 + n * 12.0;
+                } else if (tile == TILE_RAMP) {
+                    let stripe = ((px + py) % 4 < 2);
+                    if (stripe) { r = 236.0; g = 186.0; b = 28.0; }
+                    else { r = 38.0; g = 42.0; b = 48.0; }
+                } else if (tile == TILE_WAREHOUSE) {
+                    let rib = (px % 2 == 0) ? 8.0 : -8.0;
+                    r = 98.0 + rib; g = 106.0 + rib; b = 114.0 + rib;
+                } else if (tile == TILE_AMMU_SIGN) {
+                    if (py < 2) { r = 176.0; g = 34.0; b = 34.0; }
+                    else if (px >= 2 && px <= 5 && py >= 3 && py <= 6) { r = 225.0; g = 186.0; b = 52.0; }
+                    else { r = 72.0; g = 68.0; b = 74.0; }
+                } else if (tile == TILE_POLICE_HQ) {
+                    if (py >= 2 && py <= 3) { r = 30.0; g = 86.0; b = 204.0; }
+                    else { r = 182.0 + n * 8.0; g = 188.0 + n * 8.0; b = 198.0 + n * 8.0; }
+                } else if (tile == TILE_HOSPITAL) {
+                    let cross = ((px >= 3 && px <= 4 && py >= 1 && py <= 6) || (py >= 3 && py <= 4 && px >= 1 && px <= 6));
+                    if (cross) { r = 224.0; g = 38.0; b = 38.0; }
+                    else { r = 238.0 + n * 6.0; g = 242.0 + n * 6.0; b = 248.0; }
+                } else if (tile == TILE_CAR_PAINT) {
+                    let gloss = 242.0 + math.sin((px + py) * 0.45) * 12.0;
+                    r = gloss; g = gloss; b = gloss;
+                } else if (tile == TILE_WINDSHIELD) {
+                    let glare = (px + py >= 5 && px + py <= 7) ? 38.0 : 0.0;
+                    r = 38.0 + glare; g = 58.0 + glare; b = 84.0 + glare;
+                } else if (tile == TILE_HEADLIGHT) {
+                    r = 255.0; g = 248.0; b = 212.0;
+                } else if (tile == TILE_SIREN_R) {
+                    r = 255.0; g = 42.0; b = 42.0;
+                } else if (tile == TILE_SIREN_B) {
+                    r = 46.0; g = 128.0; b = 255.0;
+                } else if (tile == TILE_GLOW_RING) {
+                    let dxg = px - 3.5; let dyg = py - 3.5;
+                    let rg = math.sqrt(dxg * dxg + dyg * dyg);
+                    if (rg <= 3.7 && rg >= 2.2) { r = 255.0; g = 255.0; b = 255.0; a = 220.0; }
+                    else if (rg < 2.2) { r = 255.0; g = 255.0; b = 255.0; a = 80.0; }
+                    else { r = 255.0; g = 255.0; b = 255.0; a = 0.0; }
+                } else if (tile == TILE_BLOOD_DECAL) {
+                    let dxb = px - 3.5; let dyb = py - 3.5;
+                    let rb = math.sqrt(dxb * dxb + dyb * dyb) + n * 0.7;
+                    if (rb < 1.8) {
+                        r = 128.0; g = 14.0; b = 18.0; a = 205.0;
+                    } else if (rb < 3.4) {
+                        let fall = 1.0 - (rb - 1.8) / 1.6;
+                        r = 142.0; g = 18.0; b = 22.0; a = 185.0 * fall;
+                    } else {
+                        r = 120.0; g = 12.0; b = 16.0; a = 0.0;
+                    }
+                }
+
+                setPx128(buf, tx + px, ty + py, r, g, b, a);
+            }
+        }
+    }
+
+    return egui.gfxCreateTexture(128, 128, buf, sach);
+}

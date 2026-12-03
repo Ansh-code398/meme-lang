@@ -122,23 +122,34 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
       if (!Ctx) return null;
       if (!window.__memeAudioCtx) window.__memeAudioCtx = new Ctx();
       const ctx = window.__memeAudioCtx;
+      const flushQueued = () => {
+        try {
+          if (ctx.state === "running" && !window.__memeAudioPrimed) {
+            window.__memeAudioPrimed = true;
+            const b = ctx.createBuffer(1, 1, ctx.sampleRate || 22050);
+            const s = ctx.createBufferSource();
+            s.buffer = b;
+            s.connect(ctx.destination);
+            s.start(0);
+          }
+          if (ctx.state === "running" && window.__memeAudioQueue && window.__memeAudioQueue.length > 0) {
+            const q = window.__memeAudioQueue;
+            window.__memeAudioQueue = [];
+            while (q.length > 0) { try { q.shift()(); } catch (_) {} }
+          }
+        } catch (_) {}
+      };
       if (ctx && ctx.state === "suspended" && ctx.resume) {
         const p = ctx.resume();
-        if (p && typeof p.catch === "function") p.catch(() => {});
-      }
-      if (ctx && ctx.state === "running" && !window.__memeAudioPrimed) {
-        window.__memeAudioPrimed = true;
-        try {
-          const b = ctx.createBuffer(1, 1, ctx.sampleRate || 22050);
-          const s = ctx.createBufferSource();
-          s.buffer = b;
-          s.connect(ctx.destination);
-          s.start(0);
-        } catch (_) {}
+        if (p && typeof p.then === "function") p.then(flushQueued).catch(() => {});
+      } else {
+        flushQueued();
       }
       return ctx;
     } catch (_) { return null; }
   };
+  window.addEventListener("pointerdown", () => { if (window.__memeUnlockAudio) window.__memeUnlockAudio(); }, true);
+  window.addEventListener("keydown", () => { if (window.__memeUnlockAudio) window.__memeUnlockAudio(); }, true);
   let gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: true, preserveDrawingBuffer: true, powerPreference: "high-performance" });
   let ctx2d = gl ? null : canvas.getContext("2d");
   let glProg = null, atlasTex = null, vbo = null, ibo = null, lastAtlasVer = 0;
@@ -186,16 +197,22 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
     v[3]=0; v[7]=0; v[11]=0; v[15]=1;
     return v;
   }
-  function modelM4(mx, my, mz, ry, sc) {
+  function modelM4(mx, my, mz, ry, sc, rx, rz) {
     const m = tmpMod3d;
-    if (ry === 0 && sc === 1) {
+    rx = rx || 0;
+    rz = rz || 0;
+    if (ry === 0 && sc === 1 && rx === 0 && rz === 0) {
       m[0]=1; m[1]=0; m[2]=0; m[3]=0; m[4]=0; m[5]=1; m[6]=0; m[7]=0;
       m[8]=0; m[9]=0; m[10]=1; m[11]=0; m[12]=mx; m[13]=my; m[14]=mz; m[15]=1;
       return m;
     }
-    const c = Math.cos(ry), s = Math.sin(ry);
-    m[0]=c*sc; m[1]=0; m[2]=-s*sc; m[3]=0; m[4]=0; m[5]=sc; m[6]=0; m[7]=0;
-    m[8]=s*sc; m[9]=0; m[10]=c*sc; m[11]=0; m[12]=mx; m[13]=my; m[14]=mz; m[15]=1;
+    const cx = Math.cos(rx), sx = Math.sin(rx);
+    const cy = Math.cos(ry), sy = Math.sin(ry);
+    const cz = Math.cos(rz), sz = Math.sin(rz);
+    m[0]=(cy*cz+sy*sx*sz)*sc; m[1]=(cx*sz)*sc; m[2]=(-sy*cz+cy*sx*sz)*sc; m[3]=0;
+    m[4]=(-cy*sz+sy*sx*cz)*sc; m[5]=(cx*cz)*sc; m[6]=(sy*sz+cy*sx*cz)*sc; m[7]=0;
+    m[8]=(sy*cx)*sc; m[9]=(-sx)*sc; m[10]=(cy*cx)*sc; m[11]=0;
+    m[12]=mx; m[13]=my; m[14]=mz; m[15]=1;
     return m;
   }
 
@@ -328,7 +345,7 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
         gl.activeTexture(gl.TEXTURE0);
         const aspect = canvas.width / Math.max(1, canvas.height);
 
-        const drawOne3dCmd = (vp, meshId, texId, mx, my, mz, ry, sc, state) => {
+        const drawOne3dCmd = (vp, meshId, texId, mx, my, mz, ry, sc, rx, rz, state) => {
           const mVer = Mod._meme_web_get_3d_mesh_version(meshId);
           if (mVer <= 0) return;
           let mc = mesh3dCache.get(meshId);
@@ -388,7 +405,7 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
             gl.bindTexture(gl.TEXTURE_2D, glTex);
             state.lastTex = glTex;
           }
-          const modM = modelM4(mx, my, mz, ry, sc);
+          const modM = modelM4(mx, my, mz, ry, sc, rx, rz);
           mulM4Into(tmpMvp3d, vp, modM);
           gl.uniformMatrix4fv(u3Mvp, false, tmpMvp3d);
           gl.uniformMatrix4fv(u3Model, false, modM);
@@ -443,13 +460,13 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
               for (let j = 0; j < cmdN; j++) {
                 const iBase = ciOff + j * 3;
                 if (I32[iBase + 2] !== mode) continue;
-                const fBase = cfOff + j * 5;
-                drawOne3dCmd(vp, I32[iBase], I32[iBase + 1], F32[fBase], F32[fBase + 1], F32[fBase + 2], F32[fBase + 3], F32[fBase + 4], state3d);
+                const fBase = cfOff + j * 7;
+                drawOne3dCmd(vp, I32[iBase], I32[iBase + 1], F32[fBase], F32[fBase + 1], F32[fBase + 2], F32[fBase + 3], F32[fBase + 4], F32[fBase + 5], F32[fBase + 6], state3d);
               }
             } else {
               for (const dc of pLegacy.cmds) {
                 if (dc.mode !== mode) continue;
-                drawOne3dCmd(vp, dc.mesh, dc.tex, dc.mx, dc.my, dc.mz, dc.ry, dc.sc, state3d);
+                drawOne3dCmd(vp, dc.mesh, dc.tex, dc.mx, dc.my, dc.mz, dc.ry, dc.sc, dc.rx || 0, dc.rz || 0, state3d);
               }
             }
           }
@@ -592,7 +609,7 @@ inline std::string generateZeroDomHtmlShell(const std::string &jsFileName, const
 
   window.Module = {
     locateFile(path) {
-      return path + (path.endsWith(".wasm") ? ")HTML" + verQuery + R"HTML(" : "");
+      return path + ((path.endsWith(".wasm") || path.endsWith(".data")) ? ")HTML" + verQuery + R"HTML(" : "");
     },
     onRuntimeInitialized() {
       Mod = window.Module;
@@ -1093,7 +1110,9 @@ MEME_WEB_EXPORT inline const char *meme_web_get_3d_passes_json() {
             if (j > 0) oss << ",";
             oss << "{\"mesh\":" << c.meshId << ",\"tex\":" << c.texId
                 << ",\"mx\":" << c.modelX << ",\"my\":" << c.modelY << ",\"mz\":" << c.modelZ
-                << ",\"ry\":" << c.rotY << ",\"sc\":" << c.scale << ",\"mode\":" << c.passMode << "}";
+                << ",\"ry\":" << c.rotY << ",\"sc\":" << c.scale
+                << ",\"rx\":" << c.rotX << ",\"rz\":" << c.rotZ
+                << ",\"mode\":" << c.passMode << "}";
         }
         oss << "]}";
     }
@@ -1212,13 +1231,15 @@ MEME_WEB_EXPORT inline const float *meme_web_get_3d_cmd_floats_ptr(int passIdx) 
     auto *s = MemeWebHost::g_activeSession;
     if (!s || passIdx < 0 || static_cast<size_t>(passIdx) >= s->gfxPasses.size()) return nullptr;
     const auto &cmds = s->gfxPasses[static_cast<size_t>(passIdx)].drawCmds;
-    s_cf.reserve(cmds.size() * 5);
+    s_cf.reserve(cmds.size() * 7);
     for (const auto &c : cmds) {
         s_cf.push_back(c.modelX);
         s_cf.push_back(c.modelY);
         s_cf.push_back(c.modelZ);
         s_cf.push_back(c.rotY);
         s_cf.push_back(c.scale);
+        s_cf.push_back(c.rotX);
+        s_cf.push_back(c.rotZ);
     }
     return s_cf.empty() ? nullptr : s_cf.data();
 }

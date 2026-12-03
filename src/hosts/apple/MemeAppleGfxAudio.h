@@ -151,15 +151,20 @@ inline Mat4Col buildViewMatrix(float cx, float cy, float cz, float yaw, float pi
     return v;
 }
 
-inline Mat4Col buildModelMatrix(float mx, float my, float mz, float rotY, float scale) {
-    float c = std::cos(rotY);
-    float s = std::sin(rotY);
+inline Mat4Col buildModelMatrix(float mx, float my, float mz, float rotY, float scale, float rotX = 0.0f, float rotZ = 0.0f) {
+    float cx = std::cos(rotX), sx = std::sin(rotX);
+    float cy = std::cos(rotY), sy = std::sin(rotY);
+    float cz = std::cos(rotZ), sz = std::sin(rotZ);
     Mat4Col m{};
-    m.m[0] = c * scale;
-    m.m[2] = -s * scale;
-    m.m[5] = scale;
-    m.m[8] = s * scale;
-    m.m[10] = c * scale;
+    m.m[0]  = (cy * cz + sy * sx * sz) * scale;
+    m.m[1]  = (cx * sz) * scale;
+    m.m[2]  = (-sy * cz + cy * sx * sz) * scale;
+    m.m[4]  = (-cy * sz + sy * sx * cz) * scale;
+    m.m[5]  = (cx * cz) * scale;
+    m.m[6]  = (sy * sz + cy * sx * cz) * scale;
+    m.m[8]  = (sy * cx) * scale;
+    m.m[9]  = (-sx) * scale;
+    m.m[10] = (cy * cx) * scale;
     m.m[12] = mx;
     m.m[13] = my;
     m.m[14] = mz;
@@ -402,7 +407,7 @@ public:
                     auto mit = meshCache.find(dc.meshId);
                     if (mit == meshCache.end() || !mit->second.vbuf || !mit->second.ibuf || mit->second.indexCount == 0) continue;
 
-                    Mat4Col model = buildModelMatrix(dc.modelX, dc.modelY, dc.modelZ, dc.rotY, dc.scale);
+                    Mat4Col model = buildModelMatrix(dc.modelX, dc.modelY, dc.modelZ, dc.rotY, dc.scale, dc.rotX, dc.rotZ);
                     Mat4Col mvp = mulMat4(vp, model);
                     Metal3dUniforms u{};
                     std::memcpy(u.mvp, mvp.m, sizeof(u.mvp));
@@ -472,65 +477,149 @@ public:
 
     static constexpr int kOutRate = 44100;
     static constexpr int kBufFrames = 1024;
+    AudioComponentInstance audioUnit = nullptr;
     AudioQueueRef queue = nullptr;
     AudioQueueBufferRef bufs[3] = {nullptr, nullptr, nullptr};
     std::mutex mu;
     std::mutex initMu;
     std::vector<AppleActiveVoice> voices;
     std::atomic<bool> started{false};
+    std::atomic<bool> usingAudioUnit{false};
 
-    static void aqCallback(void *userData, AudioQueueRef aq, AudioQueueBufferRef buf) {
-        auto *self = static_cast<AppleAudioMixer *>(userData);
-        if (!self || !buf) return;
-        int16_t *out = static_cast<int16_t *>(buf->mAudioData);
-        int frames = kBufFrames;
-        std::memset(out, 0, static_cast<size_t>(frames) * sizeof(int16_t));
-
-        std::vector<int32_t> acc(static_cast<size_t>(frames), 0);
+    void mixFloatBlock(float *outL, float *outR, int frames) {
+        std::memset(outL, 0, static_cast<size_t>(frames) * sizeof(float));
+        if (outR) std::memset(outR, 0, static_cast<size_t>(frames) * sizeof(float));
         {
-            std::lock_guard<std::mutex> lk(self->mu);
-            for (size_t vi = 0; vi < self->voices.size();) {
-                auto &v = self->voices[vi];
+            std::lock_guard<std::mutex> lk(mu);
+            for (size_t vi = 0; vi < voices.size();) {
+                auto &v = voices[vi];
                 size_t len = v.samples.size();
                 if (len == 0 || v.pos >= static_cast<double>(len)) {
-                    self->voices.erase(self->voices.begin() + static_cast<ptrdiff_t>(vi));
+                    voices.erase(voices.begin() + static_cast<ptrdiff_t>(vi));
                     continue;
                 }
+                const double fadeIn = std::min(64.0, len * 0.15);
+                const double fadeOut = std::min(96.0, len * 0.25);
                 for (int i = 0; i < frames && v.pos < static_cast<double>(len); ++i) {
                     size_t idx0 = static_cast<size_t>(v.pos);
                     size_t idx1 = (idx0 + 1 < len) ? (idx0 + 1) : idx0;
                     double frac = v.pos - static_cast<double>(idx0);
-                    double sample = static_cast<double>(v.samples[idx0]) * (1.0 - frac) +
-                                    static_cast<double>(v.samples[idx1]) * frac;
-                    acc[static_cast<size_t>(i)] += static_cast<int32_t>(sample * v.volume * 1.35);
+                    double raw = static_cast<double>(v.samples[idx0]) * (1.0 - frac) +
+                                 static_cast<double>(v.samples[idx1]) * frac;
+                    double env = 1.0;
+                    if (v.pos < fadeIn && fadeIn > 1.0) env = v.pos / fadeIn;
+                    double rem = static_cast<double>(len) - 1.0 - v.pos;
+                    if (rem < fadeOut && fadeOut > 1.0) env = std::min(env, std::max(0.0, rem / fadeOut));
+                    float s = static_cast<float>((raw / 32768.0) * v.volume * env);
+                    outL[i] += s;
+                    if (outR) outR[i] += s;
                     v.pos += v.step;
                 }
                 if (v.pos >= static_cast<double>(len)) {
-                    self->voices.erase(self->voices.begin() + static_cast<ptrdiff_t>(vi));
+                    voices.erase(voices.begin() + static_cast<ptrdiff_t>(vi));
                 } else {
                     ++vi;
                 }
             }
         }
+        // Soft limiter prevents digital clipping distortion across overlapping SFX & music
         for (int i = 0; i < frames; ++i) {
-            out[i] = static_cast<int16_t>(std::clamp(acc[static_cast<size_t>(i)], -32767, 32767));
+            outL[i] = std::tanh(outL[i] * 0.95f);
+            if (outR) outR[i] = std::tanh(outR[i] * 0.95f);
         }
-        buf->mAudioDataByteSize = static_cast<UInt32>(frames * sizeof(int16_t));
+    }
+
+    static OSStatus auRenderCallback(void *inRefCon,
+                                     AudioUnitRenderActionFlags *ioActionFlags,
+                                     const AudioTimeStamp *inTimeStamp,
+                                     UInt32 inBusNumber,
+                                     UInt32 inNumberFrames,
+                                     AudioBufferList *ioData) {
+        (void)ioActionFlags;
+        (void)inTimeStamp;
+        (void)inBusNumber;
+        auto *self = static_cast<AppleAudioMixer *>(inRefCon);
+        if (!self || !ioData || ioData->mNumberBuffers == 0) return noErr;
+        float *bufL = static_cast<float *>(ioData->mBuffers[0].mData);
+        float *bufR = (ioData->mNumberBuffers > 1) ? static_cast<float *>(ioData->mBuffers[1].mData) : nullptr;
+        if (!bufL) return noErr;
+        if (ioData->mBuffers[0].mNumberChannels == 2 && !bufR) {
+            // Interleaved stereo fallback if host expects 1 buffer x 2ch
+            std::vector<float> tmp(inNumberFrames, 0.0f);
+            self->mixFloatBlock(tmp.data(), nullptr, static_cast<int>(inNumberFrames));
+            for (UInt32 i = 0; i < inNumberFrames; ++i) {
+                bufL[i * 2] = tmp[i];
+                bufL[i * 2 + 1] = tmp[i];
+            }
+        } else {
+            self->mixFloatBlock(bufL, bufR, static_cast<int>(inNumberFrames));
+        }
+        return noErr;
+    }
+
+    static void aqCallback(void *userData, AudioQueueRef aq, AudioQueueBufferRef buf) {
+        auto *self = static_cast<AppleAudioMixer *>(userData);
+        if (!self || !buf) return;
+        int16_t *out = static_cast<int16_t *>(buf->mAudioData);
+        float tmp[kBufFrames];
+        self->mixFloatBlock(tmp, nullptr, kBufFrames);
+        for (int i = 0; i < kBufFrames; ++i) {
+            out[i] = static_cast<int16_t>(std::clamp(tmp[i] * 32000.0f, -32767.0f, 32767.0f));
+        }
+        buf->mAudioDataByteSize = static_cast<UInt32>(kBufFrames * sizeof(int16_t));
         AudioQueueEnqueueBuffer(aq, buf, 0, nullptr);
     }
 
     void ensureStarted() {
-        if (started.load(std::memory_order_acquire) && queue) {
-            UInt32 isRunning = 0;
-            UInt32 propSz = sizeof(isRunning);
-            if (AudioQueueGetProperty(queue, kAudioQueueProperty_IsRunning, &isRunning, &propSz) == noErr && !isRunning) {
-                AudioQueueSetParameter(queue, kAudioQueueParam_Volume, 1.0f);
-                AudioQueueStart(queue, nullptr);
+        if (started.load(std::memory_order_acquire)) {
+            if (!usingAudioUnit.load(std::memory_order_relaxed) && queue) {
+                UInt32 isRunning = 0;
+                UInt32 propSz = sizeof(isRunning);
+                if (AudioQueueGetProperty(queue, kAudioQueueProperty_IsRunning, &isRunning, &propSz) == noErr && !isRunning) {
+                    AudioQueueSetParameter(queue, kAudioQueueParam_Volume, 1.0f);
+                    AudioQueueStart(queue, nullptr);
+                }
             }
             return;
         }
         std::lock_guard<std::mutex> ilk(initMu);
-        if (started.load(std::memory_order_relaxed) && queue) return;
+        if (started.load(std::memory_order_relaxed)) return;
+
+        // Primary low-latency CoreAudio AudioUnit output (zero CFRunLoop dependency)
+        AudioComponentDescription desc{};
+        desc.componentType = kAudioUnitType_Output;
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+        desc.componentSubType = kAudioUnitSubType_RemoteIO;
+#else
+        desc.componentSubType = kAudioUnitSubType_DefaultOutput;
+#endif
+        desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+        AudioComponent comp = AudioComponentFindNext(nullptr, &desc);
+        if (comp && AudioComponentInstanceNew(comp, &audioUnit) == noErr && audioUnit) {
+            AudioStreamBasicDescription auFmt{};
+            auFmt.mSampleRate = static_cast<Float64>(kOutRate);
+            auFmt.mFormatID = kAudioFormatLinearPCM;
+            auFmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved;
+            auFmt.mBytesPerPacket = sizeof(float);
+            auFmt.mFramesPerPacket = 1;
+            auFmt.mBytesPerFrame = sizeof(float);
+            auFmt.mChannelsPerFrame = 2;
+            auFmt.mBitsPerChannel = 32;
+            AudioUnitSetProperty(audioUnit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &auFmt, sizeof(auFmt));
+            AURenderCallbackStruct cb{};
+            cb.inputProc = auRenderCallback;
+            cb.inputProcRefCon = this;
+            AudioUnitSetProperty(audioUnit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof(cb));
+            if (AudioUnitInitialize(audioUnit) == noErr && AudioOutputUnitStart(audioUnit) == noErr) {
+                usingAudioUnit.store(true, std::memory_order_release);
+                started.store(true, std::memory_order_release);
+                return;
+            }
+            AudioComponentInstanceDispose(audioUnit);
+            audioUnit = nullptr;
+        }
+
+        // Fallback to AudioQueue if AudioUnit unavailable
         AudioStreamBasicDescription fmt{};
         fmt.mSampleRate = static_cast<Float64>(kOutRate);
         fmt.mFormatID = kAudioFormatLinearPCM;
@@ -569,9 +658,10 @@ public:
         v.step = std::clamp(pitch, 0.1, 4.0) * (static_cast<double>(std::max(1000, copy.sampleRate)) / static_cast<double>(kOutRate));
         v.volume = std::clamp(volume, 0.0, 2.0);
         std::lock_guard<std::mutex> lk(mu);
-        if (voices.size() < 24) {
-            voices.push_back(std::move(v));
+        if (voices.size() >= 32) {
+            voices.erase(voices.begin());
         }
+        voices.push_back(std::move(v));
         return true;
     }
 };

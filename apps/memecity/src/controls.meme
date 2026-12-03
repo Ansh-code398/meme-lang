@@ -1,0 +1,208 @@
+// apps/memecity/src/controls.meme
+// Clean Unified Desktop (Pointer-Lock + Drag Orbit Fallback, Zero Key Conflict), Touch & Gamepad Controls
+
+import "egui";
+import "math";
+
+fn makeControlState(isMobile) {
+    return {
+        "touchMode": isMobile,
+        "joyId": -1,
+        "lookId": -1,
+        "joyVecX": 0.0,
+        "joyVecY": 0.0,
+        "wasMouseInit": jhooth,
+        "prevMouseX": 0.0,
+        "prevMouseY": 0.0
+    };
+}
+
+fn deadzone(v, dz) {
+    if (math.abs(v) <= dz) { return 0.0; }
+    let s = (v > 0.0) ? 1.0 : -1.0;
+    return s * ((math.abs(v) - dz) / (1.0 - dz));
+}
+
+fn pollControls(ctrl, vw, vh, inCar, uiOpen, touchPref, sens) {
+    if (touchPref == "touch") { ctrl["touchMode"] = sach; }
+    else if (touchPref == "desktop") { ctrl["touchMode"] = jhooth; }
+
+    let gas = 0.0;
+    let brake = 0.0;
+    let steer = 0.0;
+    let moveFwd = 0.0;
+    let moveRight = 0.0;
+    let yawDelta = 0.0;
+    let pitchDelta = 0.0;
+    let spaceHeld = jhooth;
+    let shiftHeld = jhooth;
+    let fireTap = jhooth;
+    let fireHeld = jhooth;
+    let aimHeld = jhooth;
+    let lockClick = jhooth;
+
+    let carjackTap = egui.wasKeyPressed("E") || egui.wasKeyPressed("F");
+    let radioTap = egui.wasKeyPressed("R");
+    let hornTap = egui.wasKeyPressed("H");
+    let sideMissionTap = egui.wasKeyPressed("T");
+    let camTap = egui.wasKeyPressed("V");
+    let mapTap = egui.wasKeyPressed("M") || egui.wasKeyPressed("Tab");
+    let pauseTap = egui.wasKeyPressed("Escape");
+    let f3Tap = egui.wasKeyPressed("F3");
+    let f11Tap = egui.wasKeyPressed("F11");
+    let wepSelect = -1;
+    let wepCycle = 0;
+
+    for slot in 0..5 {
+        if (egui.wasKeyPressed(string(slot + 1))) { wepSelect = slot; }
+    }
+    if (egui.wasKeyPressed("Q")) { wepCycle = 1; }
+
+    let curMx = egui.mouseX();
+    let curMy = egui.mouseY();
+    if (!ctrl["wasMouseInit"]) {
+        ctrl["wasMouseInit"] = sach;
+        ctrl["prevMouseX"] = curMx;
+        ctrl["prevMouseY"] = curMy;
+    }
+    let dragDx = curMx - ctrl["prevMouseX"];
+    let dragDy = curMy - ctrl["prevMouseY"];
+    ctrl["prevMouseX"] = curMx;
+    ctrl["prevMouseY"] = curMy;
+
+    if (!uiOpen) {
+        // Movement / Driving keys cleanly separated from Camera Look!
+        if (egui.isKeyDown("W") || egui.isKeyDown("Up"))    { gas = 1.0; moveFwd = 1.0; }
+        if (egui.isKeyDown("S") || egui.isKeyDown("Down"))  { brake = 1.0; moveFwd = moveFwd - 1.0; }
+        if (egui.isKeyDown("D") || egui.isKeyDown("Right")) { steer = steer + 1.0; moveRight = moveRight + 1.0; }
+        if (egui.isKeyDown("A") || egui.isKeyDown("Left"))  { steer = steer - 1.0; moveRight = moveRight - 1.0; }
+
+        // Optional keyboard camera orbit (J/L yaw, I/K pitch) when playing without mouse look
+        if (egui.isKeyDown("L")) { yawDelta = yawDelta + 0.036 * sens; }
+        if (egui.isKeyDown("J")) { yawDelta = yawDelta - 0.036 * sens; }
+        if (egui.isKeyDown("I")) { pitchDelta = pitchDelta + 0.025 * sens; }
+        if (egui.isKeyDown("K")) { pitchDelta = pitchDelta - 0.025 * sens; }
+
+        spaceHeld = egui.isKeyDown("Space");
+        shiftHeld = egui.isKeyDown("Shift");
+        aimHeld = egui.isMouseDown(1) || egui.isMouseDown(2);
+
+        if (egui.isPointerLocked()) {
+            yawDelta = yawDelta + egui.mouseDeltaX() * 0.0022 * sens;
+            pitchDelta = pitchDelta + egui.mouseDeltaY() * 0.0018 * sens;
+            fireTap = egui.wasMousePressed(0);
+            fireHeld = egui.isMouseDown(0);
+        } else {
+            // Dragging with right/left mouse rotates camera cleanly; clicking while unlocked re-acquires pointer lock without misfiring
+            if (aimHeld && (math.abs(dragDx) > 0.1 || math.abs(dragDy) > 0.1)) {
+                yawDelta = yawDelta + dragDx * 0.005 * sens;
+                pitchDelta = pitchDelta + dragDy * 0.004 * sens;
+            }
+            if (egui.wasMousePressed(0) && !ctrl["touchMode"]) {
+                lockClick = sach;
+            }
+            if (egui.isKeyDown("Enter")) {
+                fireTap = egui.wasKeyPressed("Enter");
+                fireHeld = sach;
+            }
+        }
+
+        let wd = egui.wheelDelta();
+        if (wd > 0.4) { wepCycle = -1; }
+        else if (wd < -0.4) { wepCycle = 1; }
+    }
+
+    // Touch controls
+    let touches = egui.getTouches();
+    if (touches.length() > 0 && touchPref != "desktop") { ctrl["touchMode"] = sach; }
+    if (ctrl["touchMode"] && !uiOpen) {
+        let jx = 92.0; let jy = vh - 96.0;
+        let activeJoy = jhooth;
+        let activeLook = jhooth;
+        for ti in 0..touches.length() {
+            let tp = touches[ti];
+            let tid = tp["id"]; let tx = tp["x"]; let ty = tp["y"];
+            let ph = tp["phase"];
+            if (ph == "end" || ph == "cancel") {
+                if (tid == ctrl["joyId"]) { ctrl["joyId"] = -1; ctrl["joyVecX"] = 0.0; ctrl["joyVecY"] = 0.0; }
+                if (tid == ctrl["lookId"]) { ctrl["lookId"] = -1; }
+                continue;
+            }
+            if (ph == "start" && tx > vw - 110.0 && ty < 90.0) { pauseTap = sach; continue; }
+            if (ph == "start" && tx > vw - 175.0 && ty > vh - 190.0 && ty < vh - 120.0) { carjackTap = sach; continue; }
+            if (ph == "start" && tx > vw - 95.0 && ty > vh - 190.0 && ty < vh - 120.0) { fireTap = sach; fireHeld = sach; continue; }
+
+            if (tx < vw * 0.44 && ty > vh * 0.42 && (ctrl["joyId"] == -1 || ctrl["joyId"] == tid)) {
+                ctrl["joyId"] = tid; activeJoy = sach;
+                let dx = tx - jx; let dy = ty - jy;
+                let dist = math.sqrt(dx * dx + dy * dy);
+                let lim = math.min(54.0, dist);
+                if (dist > 4.0) {
+                    ctrl["joyVecX"] = (dx / dist) * (lim / 54.0);
+                    ctrl["joyVecY"] = (dy / dist) * (lim / 54.0);
+                }
+            } else if (tx >= vw * 0.44 && (ctrl["lookId"] == -1 || ctrl["lookId"] == tid)) {
+                ctrl["lookId"] = tid; activeLook = sach;
+                yawDelta = yawDelta + tp["dx"] * 0.0045 * sens;
+                pitchDelta = pitchDelta + tp["dy"] * 0.0036 * sens;
+            }
+        }
+        if (!activeJoy) { ctrl["joyId"] = -1; ctrl["joyVecX"] = 0.0; ctrl["joyVecY"] = 0.0; }
+        if (!activeLook) { ctrl["lookId"] = -1; }
+
+        if (ctrl["joyVecY"] < -0.15) { gas = math.max(gas, -ctrl["joyVecY"]); moveFwd = math.max(moveFwd, -ctrl["joyVecY"]); }
+        if (ctrl["joyVecY"] > 0.15)  { brake = math.max(brake, ctrl["joyVecY"]); moveFwd = math.min(moveFwd, -ctrl["joyVecY"]); }
+        if (math.abs(ctrl["joyVecX"]) > 0.12) { steer = steer + ctrl["joyVecX"]; moveRight = moveRight + ctrl["joyVecX"]; }
+    }
+
+    // Gamepad support
+    let gps = egui.getGamepads();
+    if (!uiOpen && gps.length() > 0) {
+        let gp = gps[0];
+        if (gp["connected"]) {
+            let ax = gp["axes"]; let bt = gp["buttons"];
+            if (ax.length() >= 4) {
+                let lx = deadzone(ax[0], 0.18);
+                let ly = deadzone(ax[1], 0.18);
+                steer = steer + lx; moveRight = moveRight + lx;
+                if (ly < 0.0) { gas = math.max(gas, -ly); moveFwd = math.max(moveFwd, -ly); }
+                else { brake = math.max(brake, ly); moveFwd = math.min(moveFwd, -ly); }
+                yawDelta = yawDelta + deadzone(ax[2], 0.18) * 0.055 * sens;
+                pitchDelta = pitchDelta + deadzone(ax[3], 0.18) * 0.042 * sens;
+            }
+            if (bt.length() >= 8) {
+                if (bt[0]) { spaceHeld = sach; }
+                if (bt[2] || bt[3]) { carjackTap = sach; }
+                if (bt[7]) { fireHeld = sach; gas = math.max(gas, 1.0); }
+                if (bt[6]) { brake = math.max(brake, 1.0); }
+            }
+        }
+    }
+
+    return {
+        "gas": math.clamp(gas, 0.0, 1.0),
+        "brake": math.clamp(brake, 0.0, 1.0),
+        "steer": math.clamp(steer, -1.0, 1.0),
+        "moveFwd": math.clamp(moveFwd, -1.0, 1.0),
+        "moveRight": math.clamp(moveRight, -1.0, 1.0),
+        "yawDelta": yawDelta,
+        "pitchDelta": pitchDelta,
+        "spaceHeld": spaceHeld,
+        "shiftHeld": shiftHeld,
+        "fireTap": fireTap,
+        "fireHeld": fireHeld,
+        "aimHeld": aimHeld,
+        "lockClick": lockClick,
+        "carjackTap": carjackTap,
+        "radioTap": radioTap,
+        "hornTap": hornTap,
+        "sideMissionTap": sideMissionTap,
+        "camTap": camTap,
+        "mapTap": mapTap,
+        "pauseTap": pauseTap,
+        "f3Tap": f3Tap,
+        "f11Tap": f11Tap,
+        "wepSelect": wepSelect,
+        "wepCycle": wepCycle
+    };
+}

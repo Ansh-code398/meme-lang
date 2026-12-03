@@ -1,0 +1,878 @@
+// apps/memecity/src/main.meme
+// MEME City (Mumbai Edition) — Open-World 3D GTA Action Game in 100% Pure MEMElang
+
+import "egui";
+import "math";
+import "native";
+import "./textures.meme" as textures;
+import "./city.meme" as city;
+import "./meshes.meme" as meshes;
+import "./vehicles.meme" as vehicles;
+import "./combat.meme" as combat;
+import "./police.meme" as police;
+import "./missions.meme" as missions;
+import "./audio.meme" as audio;
+import "./controls.meme" as controls;
+import "./save.meme" as save;
+import "./gps.meme" as gps;
+import "./hud.meme" as hud;
+
+let g_init = jhooth;
+let g_frameNum = 0;
+let g_texId = 0;
+let g_fxTexId = 0;
+let g_meshBank = nalla;
+let g_city = nalla;
+let g_gps = nalla;
+
+fn mainMakeList() {
+    return [];
+}
+
+let g_vehMgr = nalla;
+let g_pedMgr = nalla;
+let g_pickups = mainMakeList();
+let g_tracers = mainMakeList();
+let g_particles = mainMakeList();
+let g_player = nalla;
+let g_police = nalla;
+let g_missions = nalla;
+let g_audio = nalla;
+let g_ctrl = nalla;
+let g_cfg = nalla;
+
+let g_screen = "title";
+let g_settingsBack = "title";
+let g_activeShop = "";
+let g_isFullscreen = jhooth;
+let g_todSec = 28.0;
+let g_fovCur = 54.0;
+let g_fpsSmooth = 60.0;
+let g_toastMsg = "";
+let g_toastTimer = 0.0;
+let g_camX = -85.84;
+let g_camY = 14.0;
+let g_camZ = 75.0;
+let g_camInit = jhooth;
+let g_vw = 1040.0;
+let g_vh = 720.0;
+
+fn showToast(msg) {
+    g_toastMsg = msg;
+    g_toastTimer = 2.8;
+}
+
+fn applyWindowPreset(idx) {
+    let ws = [854, 1040, 1280, 1600];
+    let hs = [480, 720, 720, 900];
+    let i = math.clamp(idx, 0, 3);
+    native.window.setSize(ws[i], hs[i]);
+}
+
+fn enterPlayScreen() {
+    g_screen = "play";
+    if (!g_ctrl["touchMode"]) {
+        egui.setPointerLock(sach);
+    }
+}
+
+fn exitPlayToMenu(scr) {
+    g_screen = scr;
+    egui.setPointerLock(jhooth);
+}
+
+fn spawnBurstFx(kind, x, y, z, count) {
+    for i in 0..count {
+        if (g_particles.length() > 75) { break; }
+        let ang = i * (6.283185 / math.max(1, count));
+        let spd = (kind == "boom") ? (6.0 + (i % 3) * 3.5) : (2.0 + (i % 3) * 1.4);
+        g_particles.push({
+            "kind": kind,
+            "x": x, "y": y, "z": z,
+            "vx": math.cos(ang) * spd,
+            "vy": (kind == "boom") ? (4.5 + (i % 4) * 2.2) : (1.8 + (i % 2)),
+            "vz": math.sin(ang) * spd,
+            "ttl": (kind == "boom") ? 0.55 : 0.45,
+            "scale": (kind == "boom") ? 1.8 : 0.65
+        });
+    }
+}
+
+fn triggerExplosionAt(ex, ey, ez, radius) {
+    spawnBurstFx("boom", ex, ey, ez, 8);
+    audio.playSfx(g_audio, "explode", 0.96, 0.92);
+
+    let pd2 = (g_player["x"] - ex) * (g_player["x"] - ex) + (g_player["z"] - ez) * (g_player["z"] - ez);
+    if (pd2 < radius * radius) {
+        let falloff = 1.0 - math.sqrt(pd2) / radius;
+        combat.damagePlayer(g_player, 75.0 * falloff, mainMakeList());
+    }
+    let cars = g_vehMgr["cars"];
+    for i in 0..cars.length() {
+        let c = cars[i];
+        let cd2 = (c["x"] - ex) * (c["x"] - ex) + (c["z"] - ez) * (c["z"] - ez);
+        if (cd2 < radius * radius && cd2 > 0.1 && !c["exploded"]) {
+            let f = 1.0 - math.sqrt(cd2) / radius;
+            c["hp"] = math.max(0.0, c["hp"] - 140.0 * f);
+            c["vy"] = c["vy"] + 5.0 * f;
+        }
+    }
+    let offs = g_police["officers"];
+    for oi in 0..offs.length() {
+        let off = offs[oi];
+        let od2 = (off["x"] - ex) * (off["x"] - ex) + (off["z"] - ez) * (off["z"] - ez);
+        if (od2 < radius * radius && !off["dead"]) {
+            off["hp"] = 0.0;
+            off["dead"] = sach;
+            let distO = math.max(0.5, math.sqrt(od2));
+            let kVx = ((off["x"] - ex) / distO) * 6.5;
+            let kVz = ((off["z"] - ez) / distO) * 6.5;
+            combat.spawnCorpse(g_pedMgr, off["swat"] ? "swat" : "cop", off["x"], off["y"], off["z"], off["yaw"], kVx, 5.5, kVz, nalla);
+        }
+    }
+    let peds = g_pedMgr["peds"];
+    for pi in 0..peds.length() {
+        let ped = peds[pi];
+        let pd2b = (ped["x"] - ex) * (ped["x"] - ex) + (ped["z"] - ez) * (ped["z"] - ez);
+        if (pd2b < radius * radius && !ped["dead"]) {
+            ped["hp"] = 0.0;
+            ped["dead"] = sach;
+            let distP = math.max(0.5, math.sqrt(pd2b));
+            let kVxP = ((ped["x"] - ex) / distP) * 6.5;
+            let kVzP = ((ped["z"] - ez) / distP) * 6.5;
+            combat.spawnCorpse(g_pedMgr, ped["kind"], ped["x"], ped["y"], ped["z"], ped["yaw"], kVxP, 5.5, kVzP, nalla);
+        }
+    }
+}
+
+fn processFxEvents(fxEvents) {
+    for i in 0..fxEvents.length() {
+        let ev = fxEvents[i];
+        let k = ev["kind"];
+        if (k == "toast") { showToast(ev["msg"]); }
+        else if (k == "pickup") { showToast(ev["msg"]); audio.playSfx(g_audio, "pickup", 0.72, 1.15); }
+        else if (k == "door") { audio.playSfx(g_audio, "door", 0.72, 1.0); }
+        else if (k == "crash") { audio.playSfx(g_audio, "crash", math.min(0.95, 0.35 + ev["force"] * 0.025), 0.95); spawnBurstFx("smoke", ev["x"], ev["y"], ev["z"], 3); }
+        else if (k == "smoke" || k == "fire") { spawnBurstFx("smoke", ev["x"], ev["y"], ev["z"], 1); }
+        else if (k == "spark") { spawnBurstFx("smoke", ev["x"], ev["y"], ev["z"], 2); }
+        else if (k == "explode") { triggerExplosionAt(ev["x"], ev["y"], ev["z"], ev["radius"]); }
+        else if (k == "gun") {
+            let w = ev["wid"];
+            if (w == combat.WEP_SHOTGUN) { audio.playSfx(g_audio, "shotgun", 0.92, 0.95); }
+            else if (w > 0) { audio.playSfx(g_audio, "pistol", 0.78, w == combat.WEP_SMG ? 1.28 : 1.0); }
+            else { audio.playSfx(g_audio, "door", 0.65, 1.4); }
+        } else if (k == "gun_cop") {
+            audio.playSfx(g_audio, "pistol", 0.42, 0.88);
+        } else if (k == "ped_drop") {
+            g_pickups.push({"kind": "cash", "x": ev["x"], "y": 0.45, "z": ev["z"], "val": 45 + (math.floor(g_todSec * 7.0) % 75), "cd": 0.0});
+        } else if (k == "crime") {
+            police.addHeat(g_police, ev["amount"], ev["reason"], nalla);
+        } else if (k == "mission_start" || k == "mission_pass") {
+            audio.playSfx(g_audio, "pickup", 0.85, (k == "mission_pass") ? 1.35 : 0.90);
+        }
+    }
+}
+
+fn ensureChunkLoaded(chunkObj) {
+    if (chunkObj["loaded"] || chunkObj["tried"]) { return; }
+    chunkObj["tried"] = sach;
+    let mid = egui.gfxCreateMesh();
+    let ok = egui.gfxLoadM3d(mid, "chunks/chunk_" + string(chunkObj["id"]) + ".m3d");
+    chunkObj["meshId"] = mid;
+    chunkObj["loaded"] = ok;
+}
+
+fn distToChunkAABB(ch, px, pz) {
+    let dx = 0.0;
+    if (px < ch["minX"]) { dx = ch["minX"] - px; }
+    else if (px > ch["maxX"]) { dx = px - ch["maxX"]; }
+    let dz = 0.0;
+    if (pz < ch["minZ"]) { dz = ch["minZ"] - pz; }
+    else if (pz > ch["maxZ"]) { dz = pz - ch["maxZ"]; }
+    return dx * dx + dz * dz;
+}
+
+fn initGameWorld(resetToNew) {
+    if (resetToNew || g_city == nalla) {
+        g_city = city.createCity();
+    }
+    let lm = g_city["landmarks"];
+    let shX = lm.has("safehouse") ? lm["safehouse"]["x"] : -85.84;
+    let shZ = lm.has("safehouse") ? lm["safehouse"]["z"] : 95.94;
+    g_gps = gps.createGpsState(g_city);
+    g_vehMgr = vehicles.createInitialVehicles(g_city);
+    g_pedMgr = combat.createWorldPeds(g_city);
+    g_pickups = combat.createInitialPickups(g_city);
+    g_tracers = mainMakeList();
+    g_particles = mainMakeList();
+    g_player = combat.createPlayerState(shX, shZ);
+    g_police = police.createPoliceState();
+    g_missions = missions.createMissionState();
+    g_camInit = jhooth;
+}
+
+fn initEngineOnce() {
+    g_init = sach;
+    g_cfg = save.loadSettings();
+    egui.setTargetFps(g_cfg["maxFps"]);
+    g_texId = textures.loadCityTexture();
+    g_fxTexId = textures.buildFxAtlas();
+    g_meshBank = meshes.createMeshBank();
+    g_audio = audio.createAudioBank();
+    g_audio["muted"] = g_cfg["muted"];
+    g_audio["musicOn"] = g_cfg["musicOn"];
+
+    let isMobile = native.device.isMobile();
+    g_ctrl = controls.makeControlState(isMobile);
+    egui.setGameTouchMode(isMobile || g_cfg["touchPref"] == "touch");
+
+    initGameWorld(sach);
+
+    // Preload base terrain chunk_0 + 1 immediate spawn chunk on boot; remaining chunks stream at 3/frame starting frame 1
+    let chunks = g_city["chunks"];
+    let px = g_player["x"];
+    let pz = g_player["z"];
+    let loadedSpawnChunk = jhooth;
+    for ci in 0..chunks.length() {
+        let ch = chunks[ci];
+        if (ch["id"] == 0) {
+            ensureChunkLoaded(ch);
+        } else if (!loadedSpawnChunk && distToChunkAABB(ch, px, pz) <= 0.1) {
+            ensureChunkLoaded(ch);
+            loadedSpawnChunk = sach;
+        }
+    }
+}
+
+fn computeSkyColor(tod) {
+    let t = (tod - math.floor(tod / 240.0) * 240.0) / 240.0;
+    let sun = math.sin(t * 6.283185) * 0.5 + 0.5;
+    let sunset = math.max(0.0, 1.0 - math.abs(sun - 0.35) * 5.0);
+    let r = 0.08 + sun * 0.44 + sunset * 0.38;
+    let g = 0.11 + sun * 0.62 + sunset * 0.14;
+    let b = 0.20 + sun * 0.72 - sunset * 0.06;
+    return {"r": math.clamp(r, 0.06, 0.92), "g": math.clamp(g, 0.08, 0.94), "b": math.clamp(b, 0.14, 0.98), "night": (1.0 - sun)};
+}
+
+fn drawPedArticulated(x, y, z, yaw, walkPh, torsoMesh) {
+    let sw = math.sin(walkPh) * 0.18;
+    let fx = math.sin(yaw); let fz = math.cos(yaw);
+    let rx = math.cos(yaw); let rz = -math.sin(yaw);
+    let tx = x; let ty = y + 0.68; let tz = z;
+    let hx = x; let hy = y + 1.60; let hz = z;
+    let lx1 = x + rx * 0.14 + fx * sw; let lz1 = z + rz * 0.14 + fz * sw;
+    let lx2 = x - rx * 0.14 - fx * sw; let lz2 = z - rz * 0.14 - fz * sw;
+    let ax1 = x + rx * 0.36 - fx * sw; let az1 = z + rz * 0.36 - fz * sw;
+    let ax2 = x - rx * 0.36 + fx * sw; let az2 = z - rz * 0.36 + fz * sw;
+    let ly = y + 0.35;
+    let ay = y + 1.05;
+    egui.gfxDrawMesh(torsoMesh, g_fxTexId, tx, ty, tz, yaw, 1.0, 0);
+    egui.gfxDrawMesh(g_meshBank["head"], g_fxTexId, hx, hy, hz, yaw, 1.0, 0);
+    egui.gfxDrawMesh(g_meshBank["leg"], g_fxTexId, lx1, ly, lz1, yaw, 1.0, 0);
+    egui.gfxDrawMesh(g_meshBank["leg"], g_fxTexId, lx2, ly, lz2, yaw, 1.0, 0);
+    egui.gfxDrawMesh(g_meshBank["arm"], g_fxTexId, ax1, ay, az1, yaw, 1.0, 0);
+    egui.gfxDrawMesh(g_meshBank["arm"], g_fxTexId, ax2, ay, az2, yaw, 1.0, 0);
+}
+
+fn drawCorpseArticulated(cp, torsoMesh) {
+    let x = cp["x"];
+    let y = cp["y"];
+    let z = cp["z"];
+    let yaw = cp["yaw"];
+    let lieRotX = 1.5708 * cp["tumbleT"];
+    let fx = math.sin(yaw);
+    let fz = math.cos(yaw);
+    let rx = math.cos(yaw);
+    let rz = -math.sin(yaw);
+
+    // Subtle red blood decal beneath fallen NPC/officer
+    let dxDec = x + fx * 0.28;
+    let dyDec = y + 0.03;
+    let dzDec = z + fz * 0.28;
+    egui.gfxDrawMesh(g_meshBank["bloodDecal"], g_fxTexId, dxDec, dyDec, dzDec, yaw, 1.0, 2);
+
+    // 6-part articulated lying body via 10-arg gfxDrawMesh(rotX = 1.57 rad)
+    let ty = y + 0.16;
+    let hy = y + 0.21;
+    let ly = y + 0.12;
+    let ay = y + 0.16;
+    let headX = x + fx * 0.88;
+    let headZ = z + fz * 0.88;
+    let headYaw = yaw + 0.18;
+    let leg1X = x - fx * 0.34 + rx * 0.22;
+    let leg1Z = z - fz * 0.34 + rz * 0.22;
+    let leg2X = x - fx * 0.34 - rx * 0.22;
+    let leg2Z = z - fz * 0.34 - rz * 0.22;
+    let arm1X = x + fx * 0.48 + rx * 0.40;
+    let arm1Z = z + fz * 0.48 + rz * 0.40;
+    let arm2X = x + fx * 0.48 - rx * 0.40;
+    let arm2Z = z + fz * 0.48 - rz * 0.40;
+    let rZero = 0.0;
+    let headRZ = 0.12;
+    let legRZ1 = 0.24;
+    let legRZ2 = -0.24;
+    let armRZ1 = 0.48;
+    let armRZ2 = -0.48;
+
+    egui.gfxDrawMesh(torsoMesh, g_fxTexId, x, ty, z, yaw, 1.0, 0, lieRotX, rZero);
+    egui.gfxDrawMesh(g_meshBank["head"], g_fxTexId, headX, hy, headZ, headYaw, 1.0, 0, lieRotX, headRZ);
+    egui.gfxDrawMesh(g_meshBank["leg"], g_fxTexId, leg1X, ly, leg1Z, yaw, 1.0, 0, lieRotX, legRZ1);
+    egui.gfxDrawMesh(g_meshBank["leg"], g_fxTexId, leg2X, ly, leg2Z, yaw, 1.0, 0, lieRotX, legRZ2);
+    egui.gfxDrawMesh(g_meshBank["arm"], g_fxTexId, arm1X, ay, arm1Z, yaw, 1.0, 0, lieRotX, armRZ1);
+    egui.gfxDrawMesh(g_meshBank["arm"], g_fxTexId, arm2X, ay, arm2Z, yaw, 1.0, 0, lieRotX, armRZ2);
+}
+
+fn stepRespawnOverlay(dt) {
+    g_player["respawnTimer"] = g_player["respawnTimer"] - dt;
+    if (g_player["respawnTimer"] <= 0.0) {
+        let wasBust = g_player["busted"];
+        g_player["wasted"] = jhooth;
+        g_player["busted"] = jhooth;
+        g_player["bustedMeter"] = 0.0;
+        g_player["hp"] = 100.0;
+        if (wasBust) {
+            g_player["cash"] = math.max(0, g_player["cash"] - 150);
+            g_player["owned"] = [sach, jhooth, jhooth, jhooth, jhooth];
+            g_player["ammo"] = [0, 0, 0, 0, 0];
+            g_player["weaponIdx"] = 0;
+            let ps = city.findNearestLandmark(g_city, "policestation", g_player["x"], g_player["z"]);
+            if (ps != nalla) {
+                let pNode = gps.findNearestRoadNode(g_city, ps["x"], ps["z"]);
+                let rnd = g_city["roadNodes"][pNode];
+                g_player["x"] = rnd["x"];
+                g_player["y"] = rnd["y"];
+                g_player["z"] = rnd["z"];
+            }
+            showToast("Released from Police Lockup (-$150)");
+        } else {
+            g_player["cash"] = math.max(0, g_player["cash"] - 100);
+            let hosp = city.findNearestLandmark(g_city, "hospital_a", g_player["x"], g_player["z"]);
+            if (hosp != nalla) {
+                let hNode = gps.findNearestRoadNode(g_city, hosp["x"], hosp["z"]);
+                let rndH = g_city["roadNodes"][hNode];
+                g_player["x"] = rndH["x"];
+                g_player["y"] = rndH["y"];
+                g_player["z"] = rndH["z"];
+            }
+            showToast("Discharged from KEM Hospital (-$100)");
+        }
+        police.clearWanted(g_police, g_vehMgr);
+        enterPlayScreen();
+    }
+}
+
+fn onFrame(ctx, dtRaw) {
+    if (!g_init) { initEngineOnce(); }
+    let dt = math.clamp(dtRaw, 0.001, 0.05);
+    if (dt > 0.001) { g_fpsSmooth = g_fpsSmooth * 0.90 + (1.0 / dt) * 0.10; }
+    if (g_toastTimer > 0.0) { g_toastTimer = g_toastTimer - dt; if (g_toastTimer <= 0.0) { g_toastMsg = ""; } }
+
+    g_todSec = g_todSec + dt;
+    if (g_todSec >= 240.0) { g_todSec = g_todSec - 240.0; }
+    let sky = computeSkyColor(g_todSec);
+
+    let inCar = (g_player["inCarId"] >= 0);
+    let uiOpen = (g_screen != "play");
+    let ctrlOut = controls.pollControls(g_ctrl, g_vw, g_vh, inCar, uiOpen, g_cfg["touchPref"], g_cfg["sens"]);
+
+    if (ctrlOut["f3Tap"]) { g_cfg["showF3"] = !g_cfg["showF3"]; save.saveSettings(g_cfg); }
+    if (ctrlOut["f11Tap"]) { g_isFullscreen = !g_isFullscreen; native.window.setFullscreen(g_isFullscreen); }
+    if (ctrlOut["mapTap"]) {
+        if (g_screen == "play") { exitPlayToMenu("map"); }
+        else if (g_screen == "map") { enterPlayScreen(); }
+    }
+    if (ctrlOut["pauseTap"]) {
+        if (g_screen == "play") { exitPlayToMenu("pause"); }
+        else if (g_screen == "pause" || g_screen == "map" || g_screen == "shop") { enterPlayScreen(); }
+        else if (g_screen == "settings") { g_screen = g_settingsBack; }
+        else if (g_screen == "saves") { g_screen = "title"; }
+    }
+
+    let fxEvents = mainMakeList();
+    let promptMsg = "";
+    let pCar = inCar ? vehicles.findVehicleById(g_vehMgr["cars"], g_player["inCarId"]) : nalla;
+
+    if (g_screen == "play") {
+        if (ctrlOut["lockClick"]) {
+            egui.setPointerLock(sach);
+        }
+        g_player["camYaw"] = g_player["camYaw"] - ctrlOut["yawDelta"];
+        g_player["camPitch"] = math.clamp(g_player["camPitch"] - ctrlOut["pitchDelta"], -0.58, 0.30);
+        if (ctrlOut["camTap"]) {
+            g_player["camMode"] = (g_player["camMode"] + 1) % 3;
+            let cNames = ["Chase Camera", "Wide Chase", "First-Person Hood"];
+            showToast(cNames[g_player["camMode"]]);
+        }
+        if (ctrlOut["wepSelect"] >= 0 && g_player["owned"][ctrlOut["wepSelect"]]) {
+            g_player["weaponIdx"] = ctrlOut["wepSelect"];
+        }
+        if (ctrlOut["wepCycle"] != 0) {
+            for st in 1..6 {
+                let cand = (g_player["weaponIdx"] + st * ctrlOut["wepCycle"] + 5) % 5;
+                if (g_player["owned"][cand]) { g_player["weaponIdx"] = cand; break; }
+            }
+        }
+        if (ctrlOut["radioTap"] && inCar) {
+            g_audio["radioStation"] = (g_audio["radioStation"] + 1) % 4;
+            showToast("Radio: " + audio.getRadioName(g_audio["radioStation"]));
+        }
+        if (ctrlOut["hornTap"] && inCar && pCar != nalla) {
+            if (vehicles.getVehicleSpec(pCar["type"])["isCop"]) {
+                pCar["siren"] = !pCar["siren"];
+                showToast(pCar["siren"] ? "Police Siren ON" : "Police Siren OFF");
+            } else {
+                audio.playSfx(g_audio, "horn", 0.72, 1.0);
+            }
+        }
+
+        if (ctrlOut["carjackTap"]) {
+            let jRes = combat.tryCarjack(g_player, g_vehMgr, fxEvents);
+            if (jRes["action"] == "enter") {
+                pCar = jRes["car"];
+                inCar = sach;
+                let csp = vehicles.getVehicleSpec(pCar["type"]);
+                showToast("Entered " + csp["name"]);
+                if (jRes["stoleCop"]) { police.addHeat(g_police, 45.0, "Stole Police Vehicle", fxEvents); }
+                else if (jRes["carjacked"] && g_police["officers"].length() > 0) { police.addHeat(g_police, 28.0, "Carjacking", fxEvents); }
+            }
+        }
+
+        if (inCar && pCar != nalla) {
+            let stepCarRes = vehicles.stepSingleVehicle(
+                pCar, g_city,
+                -ctrlOut["steer"], ctrlOut["gas"], ctrlOut["brake"], ctrlOut["spaceHeld"], ctrlOut["shiftHeld"],
+                dt, fxEvents
+            );
+            if (stepCarRes["landed"] && stepCarRes["stuntDist"] >= 18.0 && pCar["inRampId"] >= 0) {
+                let bit = 1 << (pCar["inRampId"] % 24);
+                if ((g_player["stuntsMask"] & bit) == 0) {
+                    g_player["stuntsMask"] = g_player["stuntsMask"] | bit;
+                    g_player["stuntsCount"] = g_player["stuntsCount"] + 1;
+                }
+                g_player["cash"] = g_player["cash"] + 300;
+                fxEvents.push({"kind": "pickup", "msg": "MAST CHHALAANG! STUNT " + string(math.floor(stepCarRes["stuntDist"])) + "m (+$300)"});
+            }
+            g_player["x"] = pCar["x"];
+            g_player["y"] = pCar["y"];
+            g_player["z"] = pCar["z"];
+            g_player["yaw"] = pCar["yaw"];
+            if (pCar["speed"] > 3.5 && math.abs(ctrlOut["yawDelta"]) < 0.001 && !ctrlOut["aimHeld"]) {
+                let dYaw = pCar["yaw"] - g_player["camYaw"];
+                while (dYaw > 3.14159) { dYaw = dYaw - 6.283185; }
+                while (dYaw < -3.14159) { dYaw = dYaw + 6.283185; }
+                g_player["camYaw"] = g_player["camYaw"] + dYaw * math.min(1.0, dt * 3.2);
+            }
+            if (pCar["exploded"]) {
+                combat.damagePlayer(g_player, 85.0, fxEvents);
+                g_player["inCarId"] = -1;
+                inCar = jhooth;
+            }
+        } else {
+            g_player["inCarId"] = -1;
+            combat.stepOnFoot(g_player, g_city, ctrlOut["moveFwd"], ctrlOut["moveRight"], ctrlOut["shiftHeld"], ctrlOut["spaceHeld"], dt);
+        }
+
+        if (g_player["fireCd"] > 0.0) { g_player["fireCd"] = g_player["fireCd"] - dt; }
+        let spW = combat.getWeaponSpec(g_player["weaponIdx"]);
+        let wantFire = spW["auto"] ? ctrlOut["fireHeld"] : ctrlOut["fireTap"];
+        if (wantFire && (!inCar || g_player["weaponIdx"] == combat.WEP_SMG)) {
+            if (!inCar) { g_player["yaw"] = g_player["camYaw"]; }
+            combat.fireWeaponRay(g_player, g_vehMgr, g_pedMgr, g_police, g_city, fxEvents, g_tracers);
+        }
+
+        // Step AI Traffic, Racers & 80 m/s Cop Pursuers
+        let allCars = g_vehMgr["cars"];
+        let copTargetSpd = math.min(police.COP_PURSUER_MAX_SPD, 52.0 + g_police["stars"] * 6.5);
+        for ci in 0..allCars.length() {
+            let car = allCars[ci];
+            if (car["id"] == g_player["inCarId"] || car["driver"] == "ambulance") { continue; }
+            if (car["driver"] == "cop" && !car["exploded"]) {
+                let aiC = vehicles.driveAiTowards(car, g_player["x"], g_player["z"], copTargetSpd, allCars, dt);
+                vehicles.stepSingleVehicle(car, g_city, aiC["steer"], aiC["gas"], aiC["brake"], jhooth, sach, dt, fxEvents);
+            } else if (car["driver"] == "racer" && !car["exploded"] && g_missions["checkpoints"].length() > 0) {
+                let tgtCp = g_missions["checkpoints"][math.min(g_missions["cpIdx"], g_missions["checkpoints"].length() - 1)];
+                let aiR = vehicles.driveAiTowards(car, tgtCp["x"], tgtCp["z"], 72.0, allCars, dt);
+                vehicles.stepSingleVehicle(car, g_city, aiR["steer"], aiR["gas"], aiR["brake"], jhooth, jhooth, dt, fxEvents);
+            } else if ((car["driver"] == "npc" || car["driver"] == "mission") && !car["exploded"]) {
+                let aiN = vehicles.stepNpcTraffic(car, g_city, allCars, dt);
+                vehicles.stepSingleVehicle(car, g_city, aiN["steer"], aiN["gas"], aiN["brake"], jhooth, jhooth, dt, fxEvents);
+            } else {
+                vehicles.stepSingleVehicle(car, g_city, 0.0, 0.0, 0.0, jhooth, jhooth, dt, fxEvents);
+            }
+        }
+        vehicles.stepVehicleCollisions(allCars, fxEvents);
+        vehicles.maintainTraffic(g_vehMgr, g_city, g_player["x"], g_player["z"]);
+        combat.maintainPeds(g_pedMgr, g_city, g_player["x"], g_player["z"]);
+        combat.stepPedsAndPickups(g_pedMgr, g_pickups, g_tracers, g_vehMgr, g_player, g_city, dt, fxEvents);
+        combat.stepCorpses(g_pedMgr, g_city, g_player["x"], g_player["z"], dt);
+        police.stepPoliceSystem(g_police, g_player, g_vehMgr, g_city, dt, fxEvents);
+        police.stepAmbulanceDispatch(g_police, g_pedMgr, g_vehMgr, g_city, g_gps, g_player, dt, fxEvents);
+        missions.stepMissionLogic(g_missions, g_player, g_vehMgr, g_police, g_city, dt, fxEvents);
+
+        let stPtNow = (g_missions["storyIdx"] < 6) ? missions.getStoryPoint(g_city, g_missions["storyIdx"]) : nalla;
+        gps.updateGpsNavigation(g_gps, g_city, g_player, g_missions, stPtNow, fxEvents);
+
+        let lmHit = missions.checkNearbyLandmark(g_city, g_player["x"], g_player["z"]);
+        let stadSide = missions.pickLandmark(g_city, "nationalstadium", 0);
+        let parkSide = missions.pickLandmark(g_city, "park", 0);
+        let rdx = g_player["x"] - stadSide["x"]; let rdz = g_player["z"] - stadSide["z"];
+        let cdx = g_player["x"] - parkSide["x"]; let cdz = g_player["z"] - parkSide["z"];
+        let onSideBeacon = (g_missions["activeType"] == "none") && ((rdx * rdx + rdz * rdz < 14.0 * 14.0) || (cdx * cdx + cdz * cdz < 10.0 * 10.0));
+
+        if (!inCar) {
+            let nearCar = vehicles.findNearestVehicle(allCars, g_player["x"], g_player["z"], 4.8);
+            if (nearCar != nalla) {
+                promptMsg = "Press [E] to Steal " + vehicles.getVehicleSpec(nearCar["type"])["name"];
+            }
+        } else if (pCar != nalla && g_missions["activeType"] == "none" && lmHit == nalla && !onSideBeacon) {
+            let specP = vehicles.getVehicleSpec(pCar["type"]);
+            if (specP["isTaxi"]) {
+                promptMsg = "Press [T] for Kaali-Peeli Meter Fare";
+                if (ctrlOut["sideMissionTap"]) { missions.startTaxiSideMission(g_missions, g_player, g_city, fxEvents); }
+            } else if (specP["isCop"]) {
+                promptMsg = "Press [T] for Mumbai Vigilante Dispatch";
+                if (ctrlOut["sideMissionTap"]) { missions.startVigilanteSideMission(g_missions, g_player, g_vehMgr, g_city, fxEvents); }
+            }
+        }
+
+        // Story Mission Marker Trigger
+        if (g_missions["activeType"] == "none" && g_missions["storyIdx"] < 6) {
+            let spPt = missions.getStoryPoint(g_city, g_missions["storyIdx"]);
+            let mdx = g_player["x"] - spPt["x"]; let mdz = g_player["z"] - spPt["z"];
+            if (mdx * mdx + mdz * mdz < 8.0 * 8.0) {
+                missions.startStoryMission(g_missions, g_player, g_vehMgr, g_pedMgr, g_police, g_city, fxEvents);
+            } else if (mdx * mdx + mdz * mdz < 20.0 * 20.0 && promptMsg == "") {
+                promptMsg = "Story Beacon: " + spPt["title"];
+            }
+        }
+
+        // Dynamic Side Beacons anchored to real National Stadium (Sea Link Race) & Park (Dabbawala)
+        if (g_missions["activeType"] == "none" && lmHit == nalla) {
+            if (rdx * rdx + rdz * rdz < 14.0 * 14.0) {
+                promptMsg = "Press [T] Sea Link Race ($150 Entry)";
+                if (ctrlOut["sideMissionTap"]) { missions.startRaceSideMission(g_missions, g_player, g_vehMgr, g_city, fxEvents); }
+            } else if (cdx * cdx + cdz * cdz < 10.0 * 10.0) {
+                promptMsg = "Press [T] Start Dabbawala Courier Run";
+                if (ctrlOut["sideMissionTap"]) { missions.startCourierSideMission(g_missions, g_city, fxEvents); }
+            }
+        }
+
+        // Landmark Services (Spray, Ammu-Store, Safehouse, Gas Station)
+        if (lmHit != nalla) {
+            let lk = lmHit["kind"];
+            if (lk == "spray") {
+                if (inCar && pCar != nalla) {
+                    promptMsg = lmHit["name"] + ": Press [T] Respray & Clear Stars ($250)";
+                    if (ctrlOut["sideMissionTap"]) {
+                        if (g_player["cash"] >= 250) {
+                            g_player["cash"] = g_player["cash"] - 250;
+                            pCar["hp"] = pCar["maxHp"]; pCar["flatTires"] = jhooth;
+                            police.clearWanted(g_police, g_vehMgr);
+                            showToast("Car Repainted! Naka Bandi Cleared");
+                            audio.playSfx(g_audio, "pickup", 0.85, 1.2);
+                        } else { showToast("Need $250 for Pay 'n' Spray!"); }
+                    }
+                } else { promptMsg = lmHit["name"] + " (Drive a car inside)"; }
+            } else if (lk == "gasstation") {
+                if (inCar && pCar != nalla && pCar["hp"] < pCar["maxHp"]) {
+                    promptMsg = lmHit["name"] + ": Press [T] Quick Repair ($100)";
+                    if (ctrlOut["sideMissionTap"]) {
+                        if (g_player["cash"] >= 100) {
+                            g_player["cash"] = g_player["cash"] - 100;
+                            pCar["hp"] = pCar["maxHp"]; pCar["flatTires"] = jhooth;
+                            showToast("Vehicle Repaired!");
+                        } else { showToast("Need $100 for Service!"); }
+                    }
+                }
+            } else if (lk == "ammu" || lk == "safehouse") {
+                promptMsg = lmHit["name"] + ": Press [T] to Open Shop & Garage";
+                if (ctrlOut["sideMissionTap"]) {
+                    g_activeShop = lk;
+                    exitPlayToMenu("shop");
+                }
+            }
+        }
+
+        let sirenNow = (g_police["stars"] > 0) || (pCar != nalla && pCar["siren"]);
+        let carMaxSpd = (pCar != nalla) ? vehicles.getVehicleSpec(pCar["type"])["maxSpeed"] : 55.0;
+        audio.stepContinuousAudio(g_audio, inCar, (pCar != nalla) ? math.abs(pCar["speed"]) : 0.0, carMaxSpd, (pCar != nalla && pCar["drifting"]), sirenNow, dt);
+
+        if (g_player["wasted"]) { exitPlayToMenu("wasted"); }
+        else if (g_player["busted"]) { exitPlayToMenu("busted"); }
+    } else if (g_screen == "wasted" || g_screen == "busted") {
+        stepRespawnOverlay(dt);
+    } else if (g_screen == "title" || g_screen == "saves" || (g_screen == "settings" && g_settingsBack == "title")) {
+        g_player["camYaw"] = g_player["camYaw"] + dt * 0.16;
+    }
+
+    processFxEvents(fxEvents);
+
+    // Step lightweight FX particle pool
+    let keepPart = [];
+    for pi in 0..g_particles.length() {
+        let pt = g_particles[pi];
+        pt["ttl"] = pt["ttl"] - dt;
+        if (pt["ttl"] <= 0.0) { continue; }
+        pt["vy"] = pt["vy"] - 9.0 * dt;
+        pt["x"] = pt["x"] + pt["vx"] * dt;
+        pt["y"] = math.max(0.1, pt["y"] + pt["vy"] * dt);
+        pt["z"] = pt["z"] + pt["vz"] * dt;
+        keepPart.push(pt);
+    }
+    g_particles = keepPart;
+
+    // Camera Positioning & Building Wall Spring-Arm Clamp
+    let camYaw = g_player["camYaw"];
+    let camPitch = g_player["camPitch"];
+    let isTitleCam = (g_screen == "title" || g_screen == "saves" || (g_screen == "settings" && g_settingsBack == "title"));
+    let distCam = isTitleCam ? 24.0 : ((g_player["camMode"] == 2) ? (inCar ? 0.45 : 0.0) : ((g_player["camMode"] == 1) ? (inCar ? 8.8 : 5.4) : (inCar ? 6.2 : 3.8)));
+    let heightCam = isTitleCam ? 14.0 : ((g_player["camMode"] == 2) ? 1.42 : (inCar ? 2.42 : 1.85));
+
+    let wantFov = g_cfg["fov"];
+    if (g_screen == "play") {
+        if (!inCar && ctrlOut["aimHeld"]) { wantFov = math.max(38.0, g_cfg["fov"] - 14.0); }
+        else if (inCar && pCar != nalla) { wantFov = g_cfg["fov"] + math.clamp(math.abs(pCar["speed"]) / 90.0, 0.0, 1.0) * 10.0; }
+    }
+    g_fovCur = g_fovCur + (wantFov - g_fovCur) * math.min(1.0, dt * 10.0);
+
+    let wantCamX = g_player["x"] - math.sin(camYaw) * distCam;
+    let wantCamZ = g_player["z"] - math.cos(camYaw) * distCam;
+    let wantCamY = g_player["y"] + heightCam - math.sin(camPitch) * distCam * 0.6;
+    wantCamY = math.max(g_player["y"] + 0.9, wantCamY);
+
+    if (distCam > 1.0) {
+        let camCol = city.resolveCircleCollision(g_city, wantCamX, wantCamZ, 0.5, wantCamY);
+        wantCamX = camCol["x"]; wantCamZ = camCol["z"];
+    }
+    if (!g_camInit) {
+        g_camInit = sach; g_camX = wantCamX; g_camY = wantCamY; g_camZ = wantCamZ;
+    } else {
+        let lerpC = math.min(1.0, dt * 14.0);
+        g_camX = g_camX + (wantCamX - g_camX) * lerpC;
+        g_camY = g_camY + (wantCamY - g_camY) * lerpC;
+        g_camZ = g_camZ + (wantCamZ - g_camZ) * lerpC;
+    }
+
+    // 3D Scene Pass
+    let gfxYaw = 3.14159265 - camYaw;
+    let rd = g_cfg["renderDist"];
+    let fogMax = rd * 72.0;
+    let renderR2 = (fogMax + 40.0) * (fogMax + 40.0);
+    egui.gfxBegin3D(g_camX, g_camY, g_camZ, gfxYaw, camPitch, g_fovCur, 0.25, fogMax + 90.0, sky["r"], sky["g"], sky["b"], fogMax * 0.55, fogMax);
+
+    let canStreamBoot = (g_frameNum > 0);
+    g_frameNum = g_frameNum + 1;
+
+    // Distance & Frustum-Culled Baked City Chunk Streaming (budgeted per frame for instant cold boot & smooth FPS)
+    let camFwdX = math.sin(camYaw);
+    let camFwdZ = math.cos(camYaw);
+    let chunks = g_city["chunks"];
+    let newLoads = 0;
+    for ci in 0..chunks.length() {
+        let ch = chunks[ci];
+        if (ch["id"] == 0) {
+            ensureChunkLoaded(ch);
+            if (ch["loaded"]) {
+                egui.gfxDrawMesh(ch["meshId"], g_texId, 0.0, 0.0, 0.0, 0.0, 1.0, 0);
+            }
+            continue;
+        }
+        if (!canStreamBoot && !ch["loaded"]) { continue; }
+        let d2 = distToChunkAABB(ch, g_player["x"], g_player["z"]);
+        if (d2 > renderR2) { continue; }
+        if (d2 > 65.0 * 65.0) {
+            let dotC = (ch["cx"] - g_camX) * camFwdX + (ch["cz"] - g_camZ) * camFwdZ;
+            if (dotC < -85.0) { continue; }
+        }
+        if (!ch["loaded"]) {
+            if (newLoads >= 3) { continue; }
+            newLoads = newLoads + 1;
+            ensureChunkLoaded(ch);
+        }
+        if (ch["loaded"]) {
+            egui.gfxDrawMesh(ch["meshId"], g_texId, 0.0, 0.0, 0.0, 0.0, 1.0, 0);
+        }
+    }
+
+    // Draw Baked Blender Vehicles with Continuous 10-arg rotX (Pitch) & rotZ (Body Roll)
+    let carsAll = g_vehMgr["cars"];
+    let vehMeshes = g_meshBank["vehMeshes"];
+    let sirenPhase = ((math.floor(g_todSec * 8.0) % 2) == 0);
+    for vi in 0..carsAll.length() {
+        let car = carsAll[vi];
+        let dxV = car["x"] - g_player["x"]; let dzV = car["z"] - g_player["z"];
+        if (dxV * dxV + dzV * dzV > fogMax * fogMax) { continue; }
+        let mIdx = math.clamp(car["modelIdx"], 0, vehMeshes.length() - 1);
+        let meshId = canStreamBoot ? meshes.ensureVehMeshLoaded(g_meshBank, mIdx) : vehMeshes[mIdx];
+        if (meshId < 0) { continue; }
+        let cx = car["x"]; let cy = car["y"]; let cz = car["z"];
+        let cyaw = car["yaw"]; let crx = car["rotX"]; let crz = car["rotZ"];
+        egui.gfxDrawMesh(meshId, g_texId, cx, cy, cz, cyaw, 1.0, 0, crx, crz);
+        if (car["siren"] && !car["exploded"]) {
+            let sMesh = sirenPhase ? g_meshBank["sirenA"] : g_meshBank["sirenB"];
+            let roofY = vehicles.roofHeightForModel(mIdx);
+            let sy = cy + roofY;
+            egui.gfxDrawMesh(sMesh, g_fxTexId, cx, sy, cz, cyaw, 1.0, 0, crx, crz);
+        }
+    }
+
+    // Draw Player, Living Peds, Persistent Fallen Corpses, Officers, Chopper, Spikes & Pickups
+    if (!inCar && g_player["camMode"] != 2 && !g_player["wasted"]) {
+        drawPedArticulated(g_player["x"], g_player["y"], g_player["z"], g_player["yaw"], g_player["walkPhase"], g_meshBank["torsoPlayer"]);
+    }
+    let pedsAll = g_pedMgr["peds"];
+    for pei in 0..pedsAll.length() {
+        let pd = pedsAll[pei];
+        if (pd["dead"]) { continue; }
+        if ((pd["x"] - g_player["x"]) * (pd["x"] - g_player["x"]) + (pd["z"] - g_player["z"]) * (pd["z"] - g_player["z"]) > 130.0 * 130.0) { continue; }
+        drawPedArticulated(pd["x"], pd["y"], pd["z"], pd["yaw"], pd["walkPhase"], g_meshBank["torsoCiv"]);
+    }
+    let corpsesAll = g_pedMgr["corpses"];
+    for cpi in 0..corpsesAll.length() {
+        let cp = corpsesAll[cpi];
+        let tMesh = (cp["kind"] == "swat") ? g_meshBank["torsoSwat"] : ((cp["kind"] == "cop") ? g_meshBank["torsoCop"] : g_meshBank["torsoCiv"]);
+        drawCorpseArticulated(cp, tMesh);
+    }
+    let offsAll = g_police["officers"];
+    for oi in 0..offsAll.length() {
+        let off = offsAll[oi];
+        if (off["dead"] || off["carId"] >= 0) { continue; }
+        drawPedArticulated(off["x"], off["y"], off["z"], off["yaw"], off["walkPhase"], off["swat"] ? g_meshBank["torsoSwat"] : g_meshBank["torsoCop"]);
+    }
+    if (g_police["chopper"]["active"]) {
+        let ch = g_police["chopper"];
+        egui.gfxDrawMesh(g_meshBank["chopperBody"], g_fxTexId, ch["x"], ch["y"], ch["z"], ch["yaw"], 1.0, 0);
+        egui.gfxDrawMesh(g_meshBank["chopperRotor"], g_fxTexId, ch["x"], ch["y"] + 2.15, ch["z"], ch["rotor"], 1.0, 0);
+        egui.gfxDrawMesh(g_meshBank["spotPool"], g_fxTexId, ch["spotX"], 0.14, ch["spotZ"], 0.0, 1.0, 2);
+    }
+    for ski in 0..g_police["spikes"].length() {
+        let sk = g_police["spikes"][ski];
+        egui.gfxDrawMesh(g_meshBank["spikeStrip"], g_fxTexId, sk["x"], sk["y"] + 0.05, sk["z"], sk["yaw"], 1.0, 0);
+    }
+
+    for pki in 0..g_pickups.length() {
+        let pk = g_pickups[pki];
+        if (pk["cd"] > 0.0) { continue; }
+        let pm = (pk["kind"] == "cash") ? g_meshBank["cash"] : ((pk["kind"] == "health") ? g_meshBank["health"] : ((pk["kind"] == "armor") ? g_meshBank["armor"] : g_meshBank["weaponDrop"]));
+        egui.gfxDrawMesh(pm, g_fxTexId, pk["x"], pk["y"] + math.sin(g_todSec * 3.0 + pki) * 0.16, pk["z"], g_todSec * 1.8, 1.0, 0);
+    }
+    for tri in 0..g_tracers.length() {
+        let tr = g_tracers[tri];
+        egui.gfxDrawMesh(tr["kind"] == "grenade" ? g_meshBank["grenade"] : g_meshBank["tracer"], g_fxTexId, tr["x"], tr["y"], tr["z"], tr.has("yaw") ? tr["yaw"] : 0.0, 1.0, 0);
+    }
+    for pti in 0..g_particles.length() {
+        let pt = g_particles[pti];
+        egui.gfxDrawMesh(pt["kind"] == "boom" ? g_meshBank["boom"] : g_meshBank["smoke"], g_fxTexId, pt["x"], pt["y"], pt["z"], 0.0, pt["scale"], 2);
+    }
+
+    // Active Mission Beacon + Story & Side Beacons
+    if (g_missions["activeType"] != "none") {
+        egui.gfxDrawMesh(g_meshBank["beacon"], g_fxTexId, g_missions["goalX"], 0.12, g_missions["goalZ"], g_todSec * 1.2, 1.0, 2);
+    } else {
+        if (g_missions["storyIdx"] < 6) {
+            let spB = missions.getStoryPoint(g_city, g_missions["storyIdx"]);
+            egui.gfxDrawMesh(g_meshBank["beacon"], g_fxTexId, spB["x"], 0.12, spB["z"], g_todSec * 1.2, 1.0, 2);
+        }
+        let stadB = missions.pickLandmark(g_city, "nationalstadium", 0);
+        let parkB = missions.pickLandmark(g_city, "park", 0);
+        egui.gfxDrawMesh(g_meshBank["beacon"], g_fxTexId, stadB["x"], 0.12, stadB["z"], -g_todSec, 0.9, 2);
+        egui.gfxDrawMesh(g_meshBank["beacon"], g_fxTexId, parkB["x"], 0.12, parkB["z"], g_todSec, 0.85, 2);
+    }
+
+    egui.gfxEnd3D();
+
+    // 2D GTA HUD & Exclusive Overlay Screens
+    ctx.central_panel((ui) => {
+        let p = ui.painter();
+        let aw = ui.available_width();
+        let ah = ui.available_height();
+        if (aw > 100.0) { g_vw = aw; }
+        if (ah > 100.0) { g_vh = ah; }
+
+        if (g_screen == "play") {
+            hud.drawPlayHud(p, g_vw, g_vh, g_player, pCar, g_police, g_missions, g_city, g_gps, g_audio, promptMsg, g_toastMsg, g_cfg["showF3"], g_fpsSmooth, g_todSec);
+        } else {
+            let mClick = egui.wasMousePressed(0);
+            let res = hud.drawOverlayScreen(p, g_vw, g_vh, g_screen, g_player, g_missions, g_cfg, g_city, g_gps, g_activeShop, egui.mouseX(), egui.mouseY(), mClick);
+            if (res.has("btn")) {
+                let b = res["btn"];
+                audio.playSfx(g_audio, "click", 0.72, 1.0);
+                if (g_screen == "title") {
+                    if (b == 0) { enterPlayScreen(); }
+                    else if (b == 1) { g_screen = "saves"; }
+                    else if (b == 2) { g_settingsBack = "title"; g_screen = "settings"; }
+                    else if (b == 3) { g_isFullscreen = !g_isFullscreen; native.window.setFullscreen(g_isFullscreen); }
+                } else if (g_screen == "pause") {
+                    if (b == 0) { enterPlayScreen(); }
+                    else if (b == 1) { g_screen = "map"; }
+                    else if (b == 2) { save.saveGameSlot(1, g_player, g_missions); showToast("Saved to Slot 1!"); enterPlayScreen(); }
+                    else if (b == 3) { g_settingsBack = "pause"; g_screen = "settings"; }
+                    else if (b == 4) { g_screen = "title"; }
+                }
+            }
+            if (res.has("setWaypoint")) {
+                gps.setWaypoint(g_gps, res["wx"], res["wz"], res["label"]);
+                let stPt = (g_missions["storyIdx"] < 6) ? missions.getStoryPoint(g_city, g_missions["storyIdx"]) : nalla;
+                gps.updateGpsNavigation(g_gps, g_city, g_player, g_missions, stPt, nalla);
+                showToast("GPS Route: " + res["label"]);
+                audio.playSfx(g_audio, "click", 0.72, 1.15);
+            }
+            if (res.has("clearWaypoint")) {
+                gps.clearWaypoint(g_gps);
+                let stPt2 = (g_missions["storyIdx"] < 6) ? missions.getStoryPoint(g_city, g_missions["storyIdx"]) : nalla;
+                gps.updateGpsNavigation(g_gps, g_city, g_player, g_missions, stPt2, nalla);
+                showToast("GPS Waypoint Cleared");
+                audio.playSfx(g_audio, "click", 0.65, 0.90);
+            }
+            if (res.has("opt")) {
+                let oi = res["opt"];
+                audio.playSfx(g_audio, "click", 0.72, 1.0);
+                if (oi == 0) { g_cfg["renderDist"] = (g_cfg["renderDist"] >= 6) ? 2 : (g_cfg["renderDist"] + 1); }
+                else if (oi == 1) {
+                    let fps = g_cfg["maxFps"];
+                    g_cfg["maxFps"] = (fps == 30) ? 60 : ((fps == 60) ? 120 : ((fps == 120) ? 0 : 30));
+                    egui.setTargetFps(g_cfg["maxFps"]);
+                } else if (oi == 2) { g_cfg["muted"] = !g_cfg["muted"]; g_audio["muted"] = g_cfg["muted"]; }
+                else if (oi == 3) { g_cfg["musicOn"] = !g_cfg["musicOn"]; g_audio["musicOn"] = g_cfg["musicOn"]; }
+                else if (oi == 4) { g_cfg["winPreset"] = (g_cfg["winPreset"] + 1) % 4; applyWindowPreset(g_cfg["winPreset"]); }
+                else if (oi == 5) {
+                    let fv = math.floor(g_cfg["fov"]);
+                    g_cfg["fov"] = (fv <= 48) ? 54.0 : ((fv <= 56) ? 60.0 : ((fv <= 62) ? 68.0 : 48.0));
+                } else if (oi == 6) { g_cfg["showF3"] = !g_cfg["showF3"]; }
+                else if (oi == 7) { save.saveSettings(g_cfg); g_screen = g_settingsBack; }
+                save.saveSettings(g_cfg);
+            }
+            if (res.has("loadSlot")) {
+                let sum = save.slotSummary(res["loadSlot"]);
+                if (save.applyLoadedSlot(sum, g_player, g_missions)) {
+                    showToast("Loaded Slot " + string(res["loadSlot"]) + "!");
+                    enterPlayScreen();
+                } else { showToast("Slot " + string(res["loadSlot"]) + " is empty!"); }
+            }
+            if (res.has("saveSlot")) {
+                save.saveGameSlot(res["saveSlot"], g_player, g_missions);
+                showToast("Saved to Slot " + string(res["saveSlot"]) + "!");
+            }
+            if (res.has("back")) { g_screen = "title"; }
+            if (res.has("shop")) {
+                let si = res["shop"];
+                audio.playSfx(g_audio, "click", 0.72, 1.0);
+                if (si == 0 && g_player["cash"] >= 200) { g_player["cash"] = g_player["cash"] - 200; g_player["armor"] = 100.0; showToast("Armor Equipped!"); }
+                else if (si == 1 && g_player["cash"] >= 450) { g_player["cash"] = g_player["cash"] - 450; g_player["owned"][combat.WEP_SMG] = sach; g_player["ammo"][combat.WEP_SMG] = g_player["ammo"][combat.WEP_SMG] + 60; g_player["weaponIdx"] = combat.WEP_SMG; showToast("Micro SMG Purchased!"); }
+                else if (si == 2 && g_player["cash"] >= 700) { g_player["cash"] = g_player["cash"] - 700; g_player["owned"][combat.WEP_SHOTGUN] = sach; g_player["ammo"][combat.WEP_SHOTGUN] = g_player["ammo"][combat.WEP_SHOTGUN] + 16; g_player["weaponIdx"] = combat.WEP_SHOTGUN; showToast("Shotgun Purchased!"); }
+                else if (si == 3 && g_player["cash"] >= 350) { g_player["cash"] = g_player["cash"] - 350; g_player["owned"][combat.WEP_GRENADE] = sach; g_player["ammo"][combat.WEP_GRENADE] = g_player["ammo"][combat.WEP_GRENADE] + 4; g_player["weaponIdx"] = combat.WEP_GRENADE; showToast("Frag Grenades Purchased!"); }
+                else if (si == 4) {
+                    let gVid = g_vehMgr["nextId"]; g_vehMgr["nextId"] = gVid + 1;
+                    let gVt = g_player["unlockedCars"][2] ? vehicles.VTYPE_SUPERCAR : vehicles.VTYPE_SPORTS;
+                    let gMod = vehicles.modelIdxForVType(gVt, gVid);
+                    g_vehMgr["cars"].push(vehicles.spawnVehicleEx(gVid, gVt, gMod, g_player["x"] + 5.0, g_player["y"], g_player["z"] + 5.0, 0.0, "none", -1));
+                    showToast("Garage Ride Spawned Outside!");
+                    enterPlayScreen();
+                } else if (si == 5) { enterPlayScreen(); }
+                else if (si < 4) { showToast("Not enough cash!"); }
+            }
+        }
+    });
+}
+
+egui.app("MEME City: Mumbai", onFrame);

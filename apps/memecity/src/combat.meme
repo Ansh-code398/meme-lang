@@ -1,0 +1,546 @@
+// apps/memecity/src/combat.meme
+// On-Foot Locomotion (7.5/13.5 m/s), Weapons, Persistent Corpse Pool (<=32, >=60s, >=250m) & Ground-Settling Tumble
+
+import "math";
+import "./city.meme" as city;
+import "./vehicles.meme" as vehicles;
+
+let WEP_FISTS = 0;
+let WEP_PISTOL = 1;
+let WEP_SMG = 2;
+let WEP_SHOTGUN = 3;
+let WEP_GRENADE = 4;
+
+let CORPSE_POOL_MAX = 32;
+let CORPSE_PERSIST_SEC = 60.0;
+let CORPSE_CULL_DIST = 250.0;
+
+fn getWeaponSpec(wid) {
+    if (wid == 1) { return {"name": "9mm Pistol",   "short": "Pistol",  "dmg": 34.0, "cd": 0.34, "range": 62.0, "pellets": 1, "spread": 0.02, "auto": jhooth, "noise": 22.0, "price": 180, "packAmmo": 24}; }
+    if (wid == 2) { return {"name": "Micro SMG",    "short": "SMG",     "dmg": 18.0, "cd": 0.11, "range": 52.0, "pellets": 1, "spread": 0.06, "auto": sach,   "noise": 28.0, "price": 450, "packAmmo": 60}; }
+    if (wid == 3) { return {"name": "Pump Shotgun", "short": "Shotgun", "dmg": 22.0, "cd": 0.72, "range": 34.0, "pellets": 5, "spread": 0.11, "auto": jhooth, "noise": 36.0, "price": 700, "packAmmo": 16}; }
+    if (wid == 4) { return {"name": "Frag Grenade", "short": "Grenade", "dmg": 140.0,"cd": 0.85, "range": 28.0, "pellets": 1, "spread": 0.0,  "auto": jhooth, "noise": 60.0, "price": 350, "packAmmo": 4}; }
+    return {"name": "Fists", "short": "Fists", "dmg": 24.0, "cd": 0.36, "range": 2.4, "pellets": 1, "spread": 0.0, "auto": jhooth, "noise": 5.0, "price": 0, "packAmmo": 0};
+}
+
+fn createPlayerState(startX, startZ) {
+    return {
+        "x": startX, "y": 0.10, "z": startZ,
+        "vx": 0.0, "vz": 0.0,
+        "vy": 0.0,
+        "yaw": 3.14159,
+        "camYaw": 3.14159,
+        "camPitch": -0.14,
+        "camMode": 0, // 0=Chase, 1=Wide Chase, 2=Hood/First-Person
+        "hp": 100.0,
+        "maxHp": 100.0,
+        "armor": 25.0,
+        "maxArmor": 100.0,
+        "cash": 450,
+        "inCarId": -1,
+        "weaponIdx": 1,
+        "owned": [sach, sach, jhooth, jhooth, jhooth],
+        "ammo":  [0, 36, 0, 0, 0],
+        "fireCd": 0.0,
+        "swing": 0.0,
+        "walkPhase": 0.0,
+        "moving": jhooth,
+        "wasted": jhooth,
+        "busted": jhooth,
+        "respawnTimer": 0.0,
+        "bustedMeter": 0.0,
+        "stuntsMask": 0,
+        "stuntsCount": 0,
+        "unlockedCars": [sach, jhooth, jhooth, jhooth, jhooth, jhooth]
+    };
+}
+
+fn damagePlayer(pl, amount, fxEvents) {
+    if (pl["wasted"] || pl["busted"]) { return; }
+    let rem = amount;
+    if (pl["armor"] > 0.0) {
+        let absorbed = math.min(pl["armor"], rem * 0.72);
+        pl["armor"] = pl["armor"] - absorbed;
+        rem = rem - absorbed;
+    }
+    pl["hp"] = math.max(0.0, pl["hp"] - rem);
+    fxEvents.push({"kind": "hurt", "x": pl["x"], "y": pl["y"] + 1.2, "z": pl["z"]});
+    if (pl["hp"] <= 0.0) {
+        pl["wasted"] = sach;
+        pl["respawnTimer"] = 2.6;
+        pl["inCarId"] = -1;
+    }
+}
+
+fn createInitialPickups(cityObj) {
+    let lm = cityObj["landmarks"];
+    let hosp = lm.has("hospital") ? lm["hospital"] : {"x": 241.2, "z": 242.0};
+    let polH = lm.has("policehq") ? lm["policehq"] : {"x": -44.5, "z": 173.5};
+    let bank = lm.has("bank") ? lm["bank"] : {"x": 254.2, "z": 23.8};
+    let park = lm.has("park") ? lm["park"] : {"x": -62.8, "z": 54.9};
+    let stad = lm.has("nationalstadium") ? lm["nationalstadium"] : {"x": 361.1, "z": 209.8};
+    return [
+        {"kind": "health", "x": hosp["x"] - 6.0, "y": 0.6, "z": hosp["z"] + 8.0,  "val": 50, "cd": 0.0},
+        {"kind": "armor",  "x": polH["x"] + 8.0, "y": 0.6, "z": polH["z"] - 8.0,  "val": 50, "cd": 0.0},
+        {"kind": "weapon", "x": park["x"] + 4.0, "y": 0.6, "z": park["z"] + 4.0,  "wid": WEP_SMG, "val": 45, "cd": 0.0},
+        {"kind": "weapon", "x": stad["x"] - 14.0,"y": 0.6, "z": stad["z"] + 10.0, "wid": WEP_SHOTGUN, "val": 12, "cd": 0.0},
+        {"kind": "cash",   "x": bank["x"] - 6.0, "y": 0.6, "z": bank["z"] + 6.0,  "val": 150, "cd": 0.0},
+        {"kind": "cash",   "x": -80.0,           "y": 0.6, "z": 98.0,             "val": 200, "cd": 0.0}
+    ];
+}
+
+fn spawnPed(id, kind, x, y, z, yaw) {
+    return {
+        "id": id,
+        "kind": kind, // "civ", "gang", "target"
+        "x": x, "y": y, "z": z,
+        "yaw": yaw,
+        "walkPhase": 0.0,
+        "hp": (kind == "civ") ? 45.0 : 85.0,
+        "panic": 0.0,
+        "dead": jhooth,
+        "fireCd": 0.6
+    };
+}
+
+fn spawnCorpse(pedMgr, kind, x, y, z, yaw, vx, vy, vz, fxEvents) {
+    let corpses = pedMgr["corpses"];
+    if (corpses.length() >= CORPSE_POOL_MAX) {
+        let trimmed = [];
+        for ci in 1..corpses.length() {
+            trimmed.push(corpses[ci]);
+        }
+        pedMgr["corpses"] = trimmed;
+        corpses = pedMgr["corpses"];
+    }
+    let cid = pedMgr["nextCorpseId"];
+    pedMgr["nextCorpseId"] = cid + 1;
+    corpses.push({
+        "id": cid,
+        "kind": kind,
+        "x": x, "y": y, "z": z,
+        "vx": vx, "vy": vy, "vz": vz,
+        "yaw": yaw,
+        "tumbleT": 0.0,
+        "corpseTtl": 0.0,
+        "treated": jhooth,
+        "claimedByAmb": -1
+    });
+    if (fxEvents != nalla) {
+        fxEvents.push({"kind": "casualty", "x": x, "z": z});
+    }
+}
+
+fn findCorpseById(pedMgr, cid) {
+    if (cid < 0) { return nalla; }
+    let corpses = pedMgr["corpses"];
+    for ci in 0..corpses.length() {
+        if (corpses[ci]["id"] == cid) { return corpses[ci]; }
+    }
+    return nalla;
+}
+
+fn createWorldPeds(cityObj) {
+    let peds = [];
+    let lm = cityObj["landmarks"];
+    let shX = lm.has("safehouse") ? lm["safehouse"]["x"] : -85.84;
+    let shZ = lm.has("safehouse") ? lm["safehouse"]["z"] : 95.94;
+    for i in 0..20 {
+        let sp = vehicles.findSpawnRoadSpot(cityObj, i * 67 + 13, shX, shZ, 18.0, 165.0);
+        let side = (i % 2 == 0) ? 4.2 : -4.2;
+        let px = sp["x"] + math.cos(sp["yaw"]) * side;
+        let pz = sp["z"] - math.sin(sp["yaw"]) * side;
+        let col = city.resolveCircleCollision(cityObj, px, pz, 0.35, sp["y"]);
+        peds.push(spawnPed(i + 1, "civ", col["x"], sp["y"], col["z"], sp["yaw"]));
+    }
+    return {"peds": peds, "corpses": [], "nextId": 25, "nextCorpseId": 1};
+}
+
+fn maintainPeds(pedMgr, cityObj, px, pz) {
+    let peds = pedMgr["peds"];
+    let keep = [];
+    for i in 0..peds.length() {
+        let p = peds[i];
+        if (p["dead"]) { continue; }
+        let d2 = (p["x"] - px) * (p["x"] - px) + (p["z"] - pz) * (p["z"] - pz);
+        if (d2 > 240.0 * 240.0) { continue; }
+        keep.push(p);
+    }
+    pedMgr["peds"] = keep;
+    peds = pedMgr["peds"];
+    let safety = 0;
+    while (peds.length() < 18 && safety < 8) {
+        safety = safety + 1;
+        let id = pedMgr["nextId"];
+        pedMgr["nextId"] = id + 1;
+        let sp = vehicles.findSpawnRoadSpot(cityObj, id * 53 + 11, px, pz, 45.0, 155.0);
+        let side = (id % 2 == 0) ? 4.2 : -4.2;
+        let sx = sp["x"] + math.cos(sp["yaw"]) * side;
+        let sz = sp["z"] - math.sin(sp["yaw"]) * side;
+        let col = city.resolveCircleCollision(cityObj, sx, sz, 0.35, sp["y"]);
+        peds.push(spawnPed(id, "civ", col["x"], sp["y"], col["z"], sp["yaw"]));
+    }
+}
+
+fn stepCorpses(pedMgr, cityObj, px, pz, dt) {
+    let corpses = pedMgr["corpses"];
+    let keepC = [];
+    for ci in 0..corpses.length() {
+        let cp = corpses[ci];
+        if (cp["treated"]) { continue; }
+        cp["corpseTtl"] = cp["corpseTtl"] + dt;
+        let dx = cp["x"] - px;
+        let dz = cp["z"] - pz;
+        let d2 = dx * dx + dz * dz;
+        if (cp["corpseTtl"] >= CORPSE_PERSIST_SEC) { continue; }
+        if (d2 >= CORPSE_CULL_DIST * CORPSE_CULL_DIST) { continue; }
+
+        let gGround = city.getGroundHeightAndSlope(cityObj, cp["x"], cp["z"], cp["y"])["y"];
+        if (cp["y"] > gGround + 0.02 || math.abs(cp["vx"]) > 0.05 || math.abs(cp["vz"]) > 0.05 || cp["vy"] > 0.0) {
+            cp["vy"] = cp["vy"] - 22.0 * dt;
+            let nxtX = cp["x"] + cp["vx"] * dt;
+            let nxtZ = cp["z"] + cp["vz"] * dt;
+            let colC = city.resolveCircleCollision(cityObj, nxtX, nxtZ, 0.35, cp["y"]);
+            cp["x"] = colC["x"];
+            cp["z"] = colC["z"];
+            cp["y"] = cp["y"] + cp["vy"] * dt;
+            if (cp["y"] <= gGround) {
+                cp["y"] = gGround;
+                cp["vy"] = 0.0;
+                let dampC = math.exp(-8.5 * dt);
+                cp["vx"] = cp["vx"] * dampC;
+                cp["vz"] = cp["vz"] * dampC;
+            }
+        }
+        cp["tumbleT"] = math.min(1.0, cp["tumbleT"] + dt * 4.5);
+        keepC.push(cp);
+    }
+    pedMgr["corpses"] = keepC;
+}
+
+fn tryCarjack(pl, vehMgr, fxEvents) {
+    if (pl["inCarId"] >= 0) {
+        let car = vehicles.findVehicleById(vehMgr["cars"], pl["inCarId"]);
+        pl["inCarId"] = -1;
+        if (car != nalla) {
+            let sideX = -math.cos(car["yaw"]) * 2.2;
+            let sideZ = math.sin(car["yaw"]) * 2.2;
+            pl["x"] = car["x"] + sideX;
+            pl["z"] = car["z"] + sideZ;
+            pl["y"] = car["y"];
+            car["driver"] = "none";
+            if (math.abs(car["speed"]) > 12.0) {
+                damagePlayer(pl, 12.0, fxEvents);
+                fxEvents.push({"kind": "toast", "msg": "Bailed out at speed!"});
+            }
+            fxEvents.push({"kind": "door"});
+            return {"action": "exit", "car": car};
+        }
+        return {"action": "none", "car": nalla};
+    }
+
+    let nearCar = vehicles.findNearestVehicle(vehMgr["cars"], pl["x"], pl["z"], 4.8);
+    if (nearCar == nalla) {
+        return {"action": "none", "car": nalla};
+    }
+    let wasNpc = (nearCar["driver"] == "npc" || nearCar["driver"] == "cop");
+    let wasCopCar = vehicles.getVehicleSpec(nearCar["type"])["isCop"];
+    nearCar["driver"] = "player";
+    nearCar["speed"] = nearCar["speed"] * 0.25;
+    pl["inCarId"] = nearCar["id"];
+    fxEvents.push({"kind": "door"});
+    return {"action": "enter", "car": nearCar, "carjacked": wasNpc, "stoleCop": wasCopCar};
+}
+
+fn fireWeaponRay(pl, vehMgr, pedMgr, policeState, cityObj, fxEvents, tracers) {
+    let wid = pl["weaponIdx"];
+    let sp = getWeaponSpec(wid);
+    if (pl["fireCd"] > 0.0) { return; }
+    if (wid > 0 && pl["ammo"][wid] <= 0) {
+        fxEvents.push({"kind": "toast", "msg": "Out of ammo! Visit Ammu-Store"});
+        pl["fireCd"] = 0.25;
+        return;
+    }
+    if (wid > 0) { pl["ammo"][wid] = pl["ammo"][wid] - 1; }
+    pl["fireCd"] = sp["cd"];
+    pl["swing"] = 1.0;
+
+    if (wid == WEP_GRENADE) {
+        let dirX = math.sin(pl["yaw"]);
+        let dirZ = math.cos(pl["yaw"]);
+        tracers.push({
+            "kind": "grenade",
+            "x": pl["x"] + dirX * 0.8, "y": pl["y"] + 1.4, "z": pl["z"] + dirZ * 0.8,
+            "vx": dirX * 19.0, "vy": 6.5, "vz": dirZ * 19.0,
+            "ttl": 2.0
+        });
+        fxEvents.push({"kind": "throw"});
+        return;
+    }
+
+    fxEvents.push({"kind": "gun", "wid": wid, "noise": sp["noise"]});
+
+    let aimYaw = (pl["inCarId"] >= 0) ? pl["camYaw"] : pl["yaw"];
+    let aimPitch = math.clamp(pl["camPitch"] * 0.45, -0.35, 0.35);
+    let cp = math.cos(aimPitch);
+    let ox = pl["x"];
+    let oy = pl["y"] + 1.35;
+    let oz = pl["z"];
+
+    for pIdx in 0..sp["pellets"] {
+        let jitter = (sp["pellets"] > 1) ? ((pIdx - 2) * sp["spread"] * 0.45) : 0.0;
+        let dx = math.sin(aimYaw + jitter) * cp;
+        let dy = math.sin(aimPitch);
+        let dz = math.cos(aimYaw + jitter) * cp;
+
+        let wallHit = city.raycastCity(cityObj, ox, oy, oz, dx, dy, dz, sp["range"]);
+        let maxD = wallHit["dist"];
+        let hitKind = "wall";
+        let hitObj = nalla;
+        let hitDist = maxD;
+
+        // Check Police Officers
+        let officers = policeState["officers"];
+        for oi in 0..officers.length() {
+            let cop = officers[oi];
+            if (cop["dead"]) { continue; }
+            let tx = cop["x"] - ox; let tz = cop["z"] - oz;
+            let proj = tx * dx + tz * dz;
+            if (proj > 0.4 && proj < hitDist) {
+                let perp2 = (tx - dx * proj) * (tx - dx * proj) + (tz - dz * proj) * (tz - dz * proj);
+                if (perp2 < 0.72 * 0.72) {
+                    hitDist = proj;
+                    hitKind = "cop";
+                    hitObj = cop;
+                }
+            }
+        }
+
+        // Check Pedestrians
+        let peds = pedMgr["peds"];
+        for pi in 0..peds.length() {
+            let ped = peds[pi];
+            if (ped["dead"]) { continue; }
+            let tx = ped["x"] - ox; let tz = ped["z"] - oz;
+            let proj = tx * dx + tz * dz;
+            if (proj > 0.4 && proj < hitDist) {
+                let perp2 = (tx - dx * proj) * (tx - dx * proj) + (tz - dz * proj) * (tz - dz * proj);
+                if (perp2 < 0.70 * 0.70) {
+                    hitDist = proj;
+                    hitKind = "ped";
+                    hitObj = ped;
+                }
+            }
+        }
+
+        // Check Vehicles
+        let cars = vehMgr["cars"];
+        for ci in 0..cars.length() {
+            let c = cars[ci];
+            if (c["id"] == pl["inCarId"] || c["exploded"]) { continue; }
+            let tx = c["x"] - ox; let tz = c["z"] - oz;
+            let proj = tx * dx + tz * dz;
+            if (proj > 0.6 && proj < hitDist) {
+                let perp2 = (tx - dx * proj) * (tx - dx * proj) + (tz - dz * proj) * (tz - dz * proj);
+                if (perp2 < 1.65 * 1.65) {
+                    hitDist = proj;
+                    hitKind = "car";
+                    hitObj = c;
+                }
+            }
+        }
+
+        if (wid > 0) {
+            tracers.push({
+                "kind": "tracer",
+                "x": ox + dx * math.min(hitDist * 0.5, 4.0),
+                "y": oy + dy * 1.5,
+                "z": oz + dz * math.min(hitDist * 0.5, 4.0),
+                "vx": dx * 95.0, "vy": dy * 95.0, "vz": dz * 95.0,
+                "yaw": aimYaw + jitter,
+                "ttl": math.min(0.28, hitDist / 95.0)
+            });
+        }
+
+        if (hitKind == "cop" && hitObj != nalla) {
+            hitObj["hp"] = hitObj["hp"] - sp["dmg"];
+            fxEvents.push({"kind": "hit", "x": hitObj["x"], "y": hitObj["y"] + 1.1, "z": hitObj["z"]});
+            fxEvents.push({"kind": "crime", "amount": 55.0, "reason": "Assaulting Officer"});
+            if (hitObj["hp"] <= 0.0 && !hitObj["dead"]) {
+                hitObj["dead"] = sach;
+                spawnCorpse(pedMgr, hitObj["swat"] ? "swat" : "cop", hitObj["x"], hitObj["y"], hitObj["z"], hitObj["yaw"], dx * 4.5, 2.8, dz * 4.5, fxEvents);
+                fxEvents.push({"kind": "crime", "amount": 95.0, "reason": "Officer Down!"});
+            }
+        } else if (hitKind == "ped" && hitObj != nalla) {
+            hitObj["hp"] = hitObj["hp"] - sp["dmg"];
+            hitObj["panic"] = 6.0;
+            fxEvents.push({"kind": "hit", "x": hitObj["x"], "y": hitObj["y"] + 1.1, "z": hitObj["z"]});
+            fxEvents.push({"kind": "crime", "amount": 28.0, "reason": "Street Violence"});
+            if (hitObj["hp"] <= 0.0 && !hitObj["dead"]) {
+                hitObj["dead"] = sach;
+                spawnCorpse(pedMgr, hitObj["kind"], hitObj["x"], hitObj["y"], hitObj["z"], hitObj["yaw"], dx * 4.5, 2.8, dz * 4.5, fxEvents);
+                fxEvents.push({"kind": "ped_drop", "x": hitObj["x"], "z": hitObj["z"], "kind_ped": hitObj["kind"]});
+            }
+        } else if (hitKind == "car" && hitObj != nalla) {
+            hitObj["hp"] = math.max(0.0, hitObj["hp"] - sp["dmg"] * 0.85);
+            fxEvents.push({"kind": "spark", "x": hitObj["x"], "y": hitObj["y"] + 0.8, "z": hitObj["z"]});
+            if (hitObj["hp"] <= 0.0 && !hitObj["exploded"]) {
+                hitObj["exploded"] = sach;
+                fxEvents.push({"kind": "explode", "x": hitObj["x"], "y": hitObj["y"] + 1.0, "z": hitObj["z"], "radius": 8.0});
+                fxEvents.push({"kind": "crime", "amount": 60.0, "reason": "Vehicle Destruction"});
+            }
+        }
+    }
+}
+
+fn stepOnFoot(pl, cityObj, moveFwd, moveRight, sprintHeld, jumpHeld, dt) {
+    let maxSpd = sprintHeld ? 13.5 : 7.5;
+    let targetVx = 0.0;
+    let targetVz = 0.0;
+    let hasMove = (math.abs(moveFwd) > 0.05 || math.abs(moveRight) > 0.05);
+    if (hasMove) {
+        let sinC = math.sin(pl["camYaw"]);
+        let cosC = math.cos(pl["camYaw"]);
+        let mx = sinC * moveFwd - cosC * moveRight;
+        let mz = cosC * moveFwd + sinC * moveRight;
+        let ml = math.sqrt(mx * mx + mz * mz);
+        if (ml > 0.001) {
+            mx = mx / ml;
+            mz = mz / ml;
+            targetVx = mx * maxSpd;
+            targetVz = mz * maxSpd;
+            let wantYaw = math.atan2(mx, mz);
+            let dy = wantYaw - pl["yaw"];
+            while (dy > 3.14159) { dy = dy - 6.283185; }
+            while (dy < -3.14159) { dy = dy + 6.283185; }
+            pl["yaw"] = pl["yaw"] + dy * math.min(1.0, dt * 13.0);
+        }
+    }
+
+    let lerpRate = hasMove ? 12.0 : 14.0;
+    let factor = math.min(1.0, dt * lerpRate);
+    pl["vx"] = pl["vx"] + (targetVx - pl["vx"]) * factor;
+    pl["vz"] = pl["vz"] + (targetVz - pl["vz"]) * factor;
+    let spdNow = math.sqrt(pl["vx"] * pl["vx"] + pl["vz"] * pl["vz"]);
+    pl["moving"] = (spdNow > 0.45);
+    if (pl["moving"]) {
+        pl["walkPhase"] = pl["walkPhase"] + dt * spdNow * 1.45;
+        let col = city.resolveCircleCollision(cityObj, pl["x"] + pl["vx"] * dt, pl["z"] + pl["vz"] * dt, 0.44, pl["y"]);
+        pl["x"] = col["x"];
+        pl["z"] = col["z"];
+    }
+
+    let g = city.getGroundHeightAndSlope(cityObj, pl["x"], pl["z"], pl["y"])["y"];
+    if (pl["y"] <= g + 0.05 && jumpHeld) {
+        pl["vy"] = 8.2;
+    }
+    pl["vy"] = pl["vy"] - 22.0 * dt;
+    pl["y"] = pl["y"] + pl["vy"] * dt;
+    if (pl["y"] <= g) {
+        pl["y"] = g;
+        pl["vy"] = 0.0;
+    }
+}
+
+fn stepPedsAndPickups(pedMgr, pickups, tracers, vehMgr, pl, cityObj, dt, fxEvents) {
+    // Update tracers & thrown grenades
+    let keepT = [];
+    for ti in 0..tracers.length() {
+        let tr = tracers[ti];
+        tr["ttl"] = tr["ttl"] - dt;
+        tr["x"] = tr["x"] + tr["vx"] * dt;
+        tr["y"] = tr["y"] + tr["vy"] * dt;
+        tr["z"] = tr["z"] + tr["vz"] * dt;
+        if (tr["kind"] == "grenade") {
+            tr["vy"] = tr["vy"] - 18.0 * dt;
+            if (tr["y"] <= 0.25) {
+                tr["y"] = 0.25;
+                tr["vy"] = math.abs(tr["vy"]) * 0.42;
+                tr["vx"] = tr["vx"] * 0.65;
+                tr["vz"] = tr["vz"] * 0.65;
+            }
+            if (tr["ttl"] <= 0.0) {
+                fxEvents.push({"kind": "explode", "x": tr["x"], "y": tr["y"] + 0.5, "z": tr["z"], "radius": 9.5});
+                fxEvents.push({"kind": "crime", "amount": 85.0, "reason": "Explosives"});
+                continue;
+            }
+        }
+        if (tr["ttl"] > 0.0) { keepT.push(tr); }
+    }
+    while (tracers.length() > 0) { tracers.pop(); }
+    for k in 0..keepT.length() { tracers.push(keepT[k]); }
+
+    // Update living Pedestrians (hit-and-run knockback into persistent corpse pool or fast stroll/panic)
+    let peds = pedMgr["peds"];
+    let cars = vehMgr["cars"];
+    for pi in 0..peds.length() {
+        let ped = peds[pi];
+        if (ped["dead"]) { continue; }
+        for ci in 0..cars.length() {
+            let car = cars[ci];
+            if (math.abs(car["speed"]) < 5.0 || math.abs(ped["y"] - car["y"]) > 2.2) { continue; }
+            let dx = ped["x"] - car["x"];
+            let dz = ped["z"] - car["z"];
+            if (dx * dx + dz * dz < 2.2 * 2.2 && !ped["dead"]) {
+                ped["hp"] = 0.0;
+                ped["dead"] = sach;
+                let kVy = math.clamp(math.abs(car["speed"]) * 0.22, 3.2, 7.5);
+                spawnCorpse(pedMgr, ped["kind"], ped["x"], ped["y"], ped["z"], ped["yaw"], car["vx"] * 0.45, kVy, car["vz"] * 0.45, fxEvents);
+                fxEvents.push({"kind": "ped_drop", "x": ped["x"], "z": ped["z"], "kind_ped": ped["kind"]});
+                if (car["driver"] == "player") {
+                    fxEvents.push({"kind": "crime", "amount": 32.0, "reason": "Hit & Run"});
+                }
+                break;
+            }
+        }
+        if (ped["dead"]) { continue; }
+
+        if (ped["panic"] > 0.0) { ped["panic"] = ped["panic"] - dt; }
+        let pSpd = (ped["panic"] > 0.0) ? 8.5 : 3.2;
+        let nx = ped["x"] + math.sin(ped["yaw"]) * pSpd * dt;
+        let nz = ped["z"] + math.cos(ped["yaw"]) * pSpd * dt;
+        let col = city.resolveCircleCollision(cityObj, nx, nz, 0.35, ped["y"]);
+        let gP = city.getGroundHeightAndSlope(cityObj, col["x"], col["z"], ped["y"]);
+        if (col["hit"] || city.isWaterAt(cityObj, col["x"], gP["y"], col["z"])) {
+            ped["yaw"] = ped["yaw"] + 1.75;
+        } else {
+            ped["x"] = col["x"];
+            ped["z"] = col["z"];
+            ped["y"] = gP["y"];
+        }
+        ped["walkPhase"] = ped["walkPhase"] + dt * pSpd * 2.4;
+    }
+
+    // Collect Pickups
+    let keepP = [];
+    for ki in 0..pickups.length() {
+        let pk = pickups[ki];
+        if (pk["cd"] > 0.0) { pk["cd"] = pk["cd"] - dt; keepP.push(pk); continue; }
+        let dx = pk["x"] - pl["x"];
+        let dz = pk["z"] - pl["z"];
+        if (dx * dx + dz * dz < 2.3 * 2.3 && !pl["wasted"] && !pl["busted"]) {
+            if (pk["kind"] == "cash") {
+                pl["cash"] = pl["cash"] + pk["val"];
+                fxEvents.push({"kind": "pickup", "msg": "+$" + string(pk["val"])});
+                continue;
+            } else if (pk["kind"] == "health" && pl["hp"] < pl["maxHp"]) {
+                pl["hp"] = math.min(pl["maxHp"], pl["hp"] + pk["val"]);
+                pk["cd"] = 25.0;
+                fxEvents.push({"kind": "pickup", "msg": "+Health"});
+            } else if (pk["kind"] == "armor" && pl["armor"] < pl["maxArmor"]) {
+                pl["armor"] = math.min(pl["maxArmor"], pl["armor"] + pk["val"]);
+                pk["cd"] = 30.0;
+                fxEvents.push({"kind": "pickup", "msg": "+Body Armor"});
+            } else if (pk["kind"] == "weapon") {
+                let wid = pk["wid"];
+                pl["owned"][wid] = sach;
+                pl["ammo"][wid] = pl["ammo"][wid] + pk["val"];
+                pk["cd"] = 35.0;
+                fxEvents.push({"kind": "pickup", "msg": "+" + getWeaponSpec(wid)["short"] + " Ammo"});
+            }
+        }
+        keepP.push(pk);
+    }
+    while (pickups.length() > 0) { pickups.pop(); }
+    for kp in 0..keepP.length() { pickups.push(keepP[kp]); }
+}

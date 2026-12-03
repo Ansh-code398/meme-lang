@@ -2482,12 +2482,27 @@ inline MemeValue build_egui_module(const MemeValue &baseUi) {
         return MemeValue();
     });
     em["gfxDrawMesh"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
-        if (a.size() < 2) return MemeValue(false);
+        if (a.size() < 2 || a.size() > 10) {
+            throw std::runtime_error("egui.gfxDrawMesh expects 2 to 10 arguments, got " + std::to_string(a.size()));
+        }
         int mid = static_cast<int>(a[0].as_int());
         int tid = static_cast<int>(a[1].as_int());
         auto f = [&](size_t idx, float def) -> float { return idx < a.size() ? static_cast<float>(a[idx].as_double()) : def; };
         int passMode = a.size() > 7 ? static_cast<int>(a[7].as_int()) : 0;
-        return MemeValue(aot_ui().session.gfxDrawMesh(mid, tid, f(2, 0), f(3, 0), f(4, 0), f(5, 0), f(6, 1.0f), passMode));
+        return MemeValue(aot_ui().session.gfxDrawMesh(mid, tid, f(2, 0), f(3, 0), f(4, 0), f(5, 0), f(6, 1.0f), passMode, f(8, 0.0f), f(9, 0.0f)));
+    });
+    em["gfxLoadM3d"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        if (a.size() != 2) {
+            throw std::runtime_error("egui.gfxLoadM3d expects exactly 2 arguments, got " + std::to_string(a.size()));
+        }
+        return MemeValue(aot_ui().session.gfxLoadM3d(static_cast<int>(a[0].as_int()), a[1].to_string()));
+    });
+    em["gfxLoadMtex"] = meme_fn([](const std::vector<MemeValue> &a) -> MemeValue {
+        if (a.empty() || a.size() > 2) {
+            throw std::runtime_error("egui.gfxLoadMtex expects 1 or 2 arguments, got " + std::to_string(a.size()));
+        }
+        int ov = a.size() > 1 ? (a[1].is_truthy() ? 1 : 0) : -1;
+        return MemeValue(static_cast<int64_t>(aot_ui().session.gfxLoadMtex(a[0].to_string(), ov)));
     });
     em["gfxEnd3D"] = meme_fn([](const std::vector<MemeValue> &) -> MemeValue {
         aot_ui().session.gfxEnd3D();

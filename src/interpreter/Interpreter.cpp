@@ -6482,6 +6482,19 @@ static std::shared_ptr<MemeMap> createNativeModule(Interpreter &interpreter)
         return Value(MemeNative::hideKeyboard());
     })));
     m->set("window", Value(winMod));
+    auto assetsMod = std::make_shared<MemeMap>();
+    assetsMod->isModule = true;
+    auto readAssetsFn = Value(std::make_shared<NativeMethodCallable>("readBytes", 1, [](Interpreter &, const std::vector<Value> &a) -> Value {
+        auto mb = std::make_shared<MemeBytes>();
+        MemeNative::readAssetBytes(a[0].deref().toString(), mb->data);
+        return Value(mb);
+    }));
+    assetsMod->set("readBytes", readAssetsFn);
+    assetsMod->set("read_bytes", readAssetsFn);
+    assetsMod->set("exists", Value(std::make_shared<NativeMethodCallable>("exists", 1, [](Interpreter &, const std::vector<Value> &a) -> Value {
+        return Value(MemeNative::assetExists(a[0].deref().toString()));
+    })));
+    m->set("assets", Value(assetsMod));
     m->set("platform", Value(createPlatformModule()));
     auto permsMod = Value(createPermissionsModule(interpreter));
     m->set("permissions", permsMod);
@@ -12158,9 +12171,16 @@ public:
     }
 };
 
+void Interpreter::setCurrentFilePath(const std::string &path)
+{
+    currentFilePath = path;
+    MemeNative::setSourceFilePath(path);
+}
+
 Interpreter::Interpreter(std::ostream &out, std::istream &in)
     : globals(std::make_shared<Environment>(nullptr, 0)), environment(globals), out(out), in(in)
 {
+    MemeNative::setSourceFilePath("");
     // Type checking
     auto typeFunc = Value(std::make_shared<PataLagaBuiltin>());
     globals->define("kya_hai", typeFunc);
@@ -13262,12 +13282,20 @@ Interpreter::Interpreter(std::ostream &out, std::istream &in)
                                         f(11, 48.0f), f(12, 128.0f));
             return Value();
         })));
-        eguiMod->set("gfxDrawMesh", Value(std::make_shared<NativeMethodCallable>("gfxDrawMesh", 2, 8, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+        eguiMod->set("gfxDrawMesh", Value(std::make_shared<NativeMethodCallable>("gfxDrawMesh", 2, 10, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
             int mid = static_cast<int>(toLongLong(a[0]));
             int tid = static_cast<int>(toLongLong(a[1]));
             auto f = [&](size_t idx, float def) -> float { return idx < a.size() ? static_cast<float>(a[idx].deref().asDouble()) : def; };
             int passMode = a.size() > 7 ? static_cast<int>(toLongLong(a[7])) : 0;
-            return Value(interp.uiSession.gfxDrawMesh(mid, tid, f(2, 0), f(3, 0), f(4, 0), f(5, 0), f(6, 1.0f), passMode));
+            return Value(interp.uiSession.gfxDrawMesh(mid, tid, f(2, 0), f(3, 0), f(4, 0), f(5, 0), f(6, 1.0f), passMode, f(8, 0.0f), f(9, 0.0f)));
+        })));
+        eguiMod->set("gfxLoadM3d", Value(std::make_shared<NativeMethodCallable>("gfxLoadM3d", 2, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            int mid = static_cast<int>(toLongLong(a[0]));
+            return Value(interp.uiSession.gfxLoadM3d(mid, a[1].deref().toString()));
+        })));
+        eguiMod->set("gfxLoadMtex", Value(std::make_shared<NativeMethodCallable>("gfxLoadMtex", 1, 2, [](Interpreter &interp, const std::vector<Value> &a) -> Value {
+            int ov = a.size() > 1 ? (a[1].deref().isTruthy() ? 1 : 0) : -1;
+            return Value(static_cast<long long>(interp.uiSession.gfxLoadMtex(a[0].deref().toString(), ov)));
         })));
         eguiMod->set("gfxEnd3D", Value(std::make_shared<NativeMethodCallable>("gfxEnd3D", 0, [](Interpreter &interp, const std::vector<Value> &) -> Value {
             interp.uiSession.gfxEnd3D();

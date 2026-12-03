@@ -340,6 +340,24 @@ void bindIosNativeHooks() {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         auto &h = MemeNative::hooks();
+        h.assetExists = [](const std::string &relPath) -> bool {
+            @autoreleasepool {
+                std::string cleanRel;
+                if (!MemeNative::detail::normalizeAssetRelPath(relPath, cleanRel)) return false;
+                NSString *bp = [[NSBundle mainBundle] bundlePath];
+                if (!bp) return false;
+                return MemeNative::detail::probeAssetDir(std::filesystem::path([bp UTF8String]) / "assets", cleanRel, nullptr);
+            }
+        };
+        h.readAssetBytes = [](const std::string &relPath, std::vector<uint8_t> &out) -> bool {
+            @autoreleasepool {
+                std::string cleanRel;
+                if (!MemeNative::detail::normalizeAssetRelPath(relPath, cleanRel)) return false;
+                NSString *bp = [[NSBundle mainBundle] bundlePath];
+                if (!bp) return false;
+                return MemeNative::detail::probeAssetDir(std::filesystem::path([bp UTF8String]) / "assets", cleanRel, &out);
+            }
+        };
         h.dispatchMainThread = [](std::function<void()> fn) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (fn) fn();

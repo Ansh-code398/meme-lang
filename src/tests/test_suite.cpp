@@ -4076,6 +4076,396 @@ void testM1LanguageTypeCheckerAndStdlibParity()
     std::cout << "PASSED\n";
 }
 
+void testM1Engine3dAndAssetParity()
+{
+    std::cout << "[TEST] M1 3D Engine (rotX/rotZ), Bytes LE, Native Assets & Binary Loaders Parity... ";
+    namespace fs = std::filesystem;
+
+    static_assert(sizeof(Value) == 32, "Value must remain 32 bytes");
+    static_assert(sizeof(MemeUI::Gfx3dVertex) == 24, "Gfx3dVertex must remain 24 bytes");
+
+#if defined(_WIN32)
+    _putenv_s("MEME_HEADLESS", "1");
+#else
+    setenv("MEME_HEADLESS", "1", 1);
+#endif
+
+    // 1. C++ Gfx3dDrawCmd defaults & UiSession::gfxDrawMesh 8-arg vs 10-arg
+    {
+        MemeUI::Gfx3dDrawCmd defCmd;
+        assert(defCmd.rotX == 0.0f && defCmd.rotZ == 0.0f);
+
+        MemeUI::UiSession sess;
+        int mid = sess.gfxCreateMesh();
+        assert(mid > 0);
+        sess.gfxBegin3D(0.0f, 1.0f, -5.0f, 0.0f, 0.0f, 70.0f, 0.1f, 200.0f, 0.2f, 0.3f, 0.4f, 10.0f, 100.0f);
+        assert(sess.gfxDrawMesh(mid, 0, 1.0f, 2.0f, 3.0f, 0.5f, 1.25f, 0));
+        assert(sess.gfxPass.drawCmds.size() == 1);
+        assert(sess.gfxPass.drawCmds[0].rotX == 0.0f);
+        assert(sess.gfxPass.drawCmds[0].rotZ == 0.0f);
+
+        assert(sess.gfxDrawMesh(mid, 0, 4.0f, 5.0f, 6.0f, 0.75f, 2.0f, 1, 1.57f, -0.25f));
+        assert(sess.gfxPass.drawCmds.size() == 2);
+        assert(sess.gfxPass.drawCmds[1].rotX == 1.57f);
+        assert(sess.gfxPass.drawCmds[1].rotZ == -0.25f);
+        sess.gfxEnd3D();
+        assert(sess.gfxPasses.size() == 1 && sess.gfxPasses[0].drawCmds.size() == 2);
+    }
+
+    // 2. bytes.read_u16_le, read_u32_le (0xDEADBEEF / 0xFFFFFFFF), read_f32_le, slice VM vs AOT parity
+    {
+        std::string bytesCode = R"raw(
+            pakad b = bytes();
+            b.push_u16_le(0xCAFE);
+            b.push_u32_le(0xDEADBEEF);
+            b.push_u32_le(0xFFFFFFFF);
+            b.push_f32_le(-12.75f);
+            b.push_f32_le(3.5f);
+            dikha b.length();
+            dikha b.read_u16_le(0);
+            dikha b.read_u32_le(2);
+            dikha b.read_u32_le(6);
+            dikha b.read_f32_le(10);
+            dikha b.read_f32_le(14);
+            pakad s1 = b.slice(2, 10);
+            dikha s1.length();
+            dikha s1.read_u32_le(0);
+            dikha s1.read_u32_le(4);
+            pakad s2 = b.slice(-4);
+            dikha s2.length();
+            dikha s2.read_f32_le(0);
+        )raw";
+        std::string interpOut = runWithTypeCheck(bytesCode);
+        std::string nativeOut = runNativeAndCapture(bytesCode);
+        assert(interpOut == "18\n51966\n3735928559\n4294967295\n-12.75\n3.5\n8\n3735928559\n4294967295\n4\n3.5\n");
+        assert(interpOut == nativeOut);
+    }
+
+    // 3. Prepare isolated temp directory for assets, binary loaders & packager traversal tests
+    fs::path tmpRoot = fs::temp_directory_path() / "meme_m1_engine_asset_test";
+    fs::remove_all(tmpRoot);
+    fs::path assetDir = tmpRoot / "proj" / "assets";
+    fs::path outsideDir = tmpRoot / "outside";
+    fs::create_directories(assetDir / "sub");
+    fs::create_directories(tmpRoot / "proj" / "src");
+    fs::create_directories(outsideDir);
+
+    auto pushU32Le = [](std::vector<uint8_t> &v, uint32_t x) {
+        v.push_back(static_cast<uint8_t>(x & 0xFF));
+        v.push_back(static_cast<uint8_t>((x >> 8) & 0xFF));
+        v.push_back(static_cast<uint8_t>((x >> 16) & 0xFF));
+        v.push_back(static_cast<uint8_t>((x >> 24) & 0xFF));
+    };
+    auto pushF32Le = [&](std::vector<uint8_t> &v, float f) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        pushU32Le(v, bits);
+    };
+    auto writeBin = [](const fs::path &p, const std::vector<uint8_t> &data) {
+        std::ofstream ofs(p, std::ios::binary);
+        if (!data.empty()) ofs.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
+    };
+
+    // Valid sample asset bytes
+    writeBin(assetDir / "hello.bin", {0x47, 0x4F, 0x41, 0x54, 0x2A});
+    writeBin(outsideDir / "secret.txt", {'N', 'O', 'P', 'E'});
+
+    // Valid M3D1 (3 vertices, 3 indices)
+    std::vector<uint8_t> validM3d = {'M', '3', 'D', '1'};
+    pushU32Le(validM3d, 3);
+    pushU32Le(validM3d, 3);
+    for (int vi = 0; vi < 3; ++vi) {
+        pushF32Le(validM3d, static_cast<float>(vi));
+        pushF32Le(validM3d, static_cast<float>(vi) * 0.5f);
+        pushF32Le(validM3d, 0.0f);
+        pushF32Le(validM3d, 0.0f);
+        pushF32Le(validM3d, 1.0f);
+        pushU32Le(validM3d, 0xFFFFFFFFu);
+    }
+    pushU32Le(validM3d, 0);
+    pushU32Le(validM3d, 1);
+    pushU32Le(validM3d, 2);
+    writeBin(assetDir / "sub" / "tri.m3d", validM3d);
+
+    // Malformed M3D1 files
+    {
+        auto badMagic = validM3d;
+        badMagic[0] = 'X';
+        writeBin(assetDir / "bad_magic.m3d", badMagic);
+
+        std::vector<uint8_t> badSize = {'M', '3', 'D', '1'};
+        pushU32Le(badSize, 3);
+        pushU32Le(badSize, 3);
+        badSize.resize(40, 0);
+        writeBin(assetDir / "bad_size.m3d", badSize);
+
+        std::vector<uint8_t> badOverflow = {'M', '3', 'D', '1'};
+        pushU32Le(badOverflow, 0x40000000u);
+        pushU32Le(badOverflow, 3);
+        badOverflow.resize(24, 0);
+        writeBin(assetDir / "bad_overflow.m3d", badOverflow);
+
+        auto badIdx = validM3d;
+        badIdx[badIdx.size() - 4] = 99;
+        writeBin(assetDir / "bad_idx.m3d", badIdx);
+
+        std::vector<uint8_t> badTri = {'M', '3', 'D', '1'};
+        pushU32Le(badTri, 3);
+        pushU32Le(badTri, 2);
+        badTri.resize(12 + 72 + 8, 0);
+        writeBin(assetDir / "bad_tri.m3d", badTri);
+    }
+
+    // Valid MTEX (2x2 RGBA, flags=1 nearest and flags=0 linear)
+    std::vector<uint8_t> validMtex = {'M', 'T', 'E', 'X'};
+    pushU32Le(validMtex, 2);
+    pushU32Le(validMtex, 2);
+    pushU32Le(validMtex, 1);
+    for (int px = 0; px < 4; ++px) pushU32Le(validMtex, 0xFF00AA55u);
+    writeBin(assetDir / "tex_near.mtex", validMtex);
+
+    {
+        auto linMtex = validMtex;
+        linMtex[12] = 0;
+        writeBin(assetDir / "tex_lin.mtex", linMtex);
+
+        auto badTexMagic = validMtex;
+        badTexMagic[0] = 'Z';
+        writeBin(assetDir / "bad_magic.mtex", badTexMagic);
+
+        std::vector<uint8_t> badTexSize = {'M', 'T', 'E', 'X'};
+        pushU32Le(badTexSize, 4);
+        pushU32Le(badTexSize, 4);
+        pushU32Le(badTexSize, 1);
+        badTexSize.resize(32, 0);
+        writeBin(assetDir / "bad_size.mtex", badTexSize);
+
+        std::vector<uint8_t> badTexDim = {'M', 'T', 'E', 'X'};
+        pushU32Le(badTexDim, 20000);
+        pushU32Le(badTexDim, 20000);
+        pushU32Le(badTexDim, 1);
+        badTexDim.resize(32, 0);
+        writeBin(assetDir / "bad_dim.mtex", badTexDim);
+    }
+
+    // Set MEME_ASSET_DIR for asset resolver & parity tests
+    const char *prevAssetEnv = std::getenv("MEME_ASSET_DIR");
+    std::string savedAssetEnv = prevAssetEnv ? prevAssetEnv : "";
+    bool hadAssetEnv = (prevAssetEnv != nullptr);
+#if defined(_WIN32)
+    _putenv_s("MEME_ASSET_DIR", assetDir.string().c_str());
+#else
+    setenv("MEME_ASSET_DIR", assetDir.string().c_str(), 1);
+#endif
+
+    // 4. C++ MemeNative::assetExists / readAssetBytes & UiSession::gfxLoadM3d / gfxLoadMtex
+    {
+        assert(MemeNative::assetExists("hello.bin"));
+        assert(MemeNative::assetExists("sub/tri.m3d"));
+        assert(!MemeNative::assetExists("../outside/secret.txt"));
+        assert(!MemeNative::assetExists("..\\outside\\secret.txt"));
+        assert(!MemeNative::assetExists("sub/../../outside/secret.txt"));
+        assert(!MemeNative::assetExists("/etc/passwd"));
+        assert(!MemeNative::assetExists("C:\\Windows\\win.ini"));
+        assert(!MemeNative::assetExists(""));
+
+        std::vector<uint8_t> outB;
+        assert(MemeNative::readAssetBytes("hello.bin", outB));
+        assert(outB == (std::vector<uint8_t>{0x47, 0x4F, 0x41, 0x54, 0x2A}));
+        assert(!MemeNative::readAssetBytes("../outside/secret.txt", outB) && outB.empty());
+
+        // Trailing slash in probeAssetDir should work cleanly
+        assert(MemeNative::detail::probeAssetDir(fs::path(assetDir.string() + "/"), "hello.bin", nullptr));
+
+        // Runtime symlink containment in probeAssetDir
+        fs::path prefixOutsideDir = tmpRoot / "proj" / "assets_outside";
+        fs::create_directories(prefixOutsideDir);
+        writeBin(prefixOutsideDir / "secret2.txt", {'E', 'V', 'I', 'L'});
+        std::error_code symEc;
+        fs::create_symlink(outsideDir / "secret.txt", assetDir / "escape_link.txt", symEc);
+        bool hasEscapeLink = !symEc;
+        symEc.clear();
+        fs::create_symlink(prefixOutsideDir / "secret2.txt", assetDir / "prefix_escape.txt", symEc);
+        bool hasPrefixLink = !symEc;
+        symEc.clear();
+        fs::create_symlink(assetDir / "hello.bin", assetDir / "internal_link.bin", symEc);
+        bool hasInternalLink = !symEc;
+
+        if (hasEscapeLink) {
+            assert(!MemeNative::assetExists("escape_link.txt"));
+            assert(!MemeNative::readAssetBytes("escape_link.txt", outB) && outB.empty());
+        }
+        if (hasPrefixLink) {
+            assert(!MemeNative::assetExists("prefix_escape.txt"));
+            assert(!MemeNative::readAssetBytes("prefix_escape.txt", outB) && outB.empty());
+        }
+        if (hasInternalLink) {
+            assert(MemeNative::assetExists("internal_link.bin"));
+            assert(MemeNative::readAssetBytes("internal_link.bin", outB));
+            assert(outB == (std::vector<uint8_t>{0x47, 0x4F, 0x41, 0x54, 0x2A}));
+        }
+
+        MemeUI::UiSession sess;
+        int mid = sess.gfxCreateMesh();
+        assert(sess.gfxLoadM3d(mid, "sub/tri.m3d"));
+        assert(sess.gfxMeshes[mid].vertexBytes.size() == 72);
+        assert(sess.gfxMeshes[mid].indexBytes.size() == 12);
+        assert(!sess.gfxLoadM3d(mid, "bad_magic.m3d"));
+        assert(!sess.gfxLoadM3d(mid, "bad_size.m3d"));
+        assert(!sess.gfxLoadM3d(mid, "bad_overflow.m3d"));
+        assert(!sess.gfxLoadM3d(mid, "bad_idx.m3d"));
+        assert(!sess.gfxLoadM3d(mid, "bad_tri.m3d"));
+        assert(!sess.gfxLoadM3d(9999, "sub/tri.m3d"));
+
+        int tNear = sess.gfxLoadMtex("tex_near.mtex");
+        assert(tNear > 0 && sess.gfxTextures[tNear].width == 2 && sess.gfxTextures[tNear].height == 2 && sess.gfxTextures[tNear].nearestFilter);
+        int tLin = sess.gfxLoadMtex("tex_lin.mtex");
+        assert(tLin > 0 && !sess.gfxTextures[tLin].nearestFilter);
+        int tOv = sess.gfxLoadMtex("tex_lin.mtex", 1);
+        assert(tOv > 0 && sess.gfxTextures[tOv].nearestFilter);
+        assert(sess.gfxLoadMtex("bad_magic.mtex") == -1);
+        assert(sess.gfxLoadMtex("bad_size.mtex") == -1);
+        assert(sess.gfxLoadMtex("bad_dim.mtex") == -1);
+        assert(sess.gfxLoadMtex("../outside/secret.txt") == -1);
+    }
+
+    // 5. VM vs AOT Parity: native.assets.*, egui.gfxLoadM3d, egui.gfxLoadMtex, egui.gfxDrawMesh (8-arg & 10-arg)
+    {
+        std::string parityAssetAnd3d = R"raw(
+            import "native";
+            import "egui";
+
+            dikha native.assets.exists("hello.bin");
+            dikha native.assets.exists("sub/tri.m3d");
+            dikha native.assets.exists("../outside/secret.txt");
+            dikha native.assets.exists("..\\outside\\secret.txt");
+            dikha native.assets.exists("/etc/passwd");
+
+            pakad hb = native.assets.readBytes("hello.bin");
+            pakad hb2 = native.assets.read_bytes("hello.bin");
+            pakad badb = native.assets.readBytes("../outside/secret.txt");
+            dikha hb.length();
+            dikha hb.read_u32_le(0);
+            dikha hb2.length();
+            dikha badb.length();
+
+            pakad triB = native.assets.readBytes("sub/tri.m3d");
+            dikha triB.read_u32_le(4);
+            dikha triB.read_u32_le(8);
+
+            pakad mid = egui.gfxCreateMesh();
+            pakad okM3d = egui.gfxLoadM3d(mid, "sub/tri.m3d");
+            pakad bMagic = egui.gfxLoadM3d(mid, "bad_magic.m3d");
+            pakad bSize = egui.gfxLoadM3d(mid, "bad_size.m3d");
+            pakad bOver = egui.gfxLoadM3d(mid, "bad_overflow.m3d");
+            pakad bIdx = egui.gfxLoadM3d(mid, "bad_idx.m3d");
+            pakad bTri = egui.gfxLoadM3d(mid, "bad_tri.m3d");
+            dikha f"{okM3d}|{bMagic}|{bSize}|{bOver}|{bIdx}|{bTri}";
+
+            pakad tid = egui.gfxLoadMtex("tex_near.mtex");
+            pakad tBadM = egui.gfxLoadMtex("bad_magic.mtex");
+            pakad tBadS = egui.gfxLoadMtex("bad_size.mtex");
+            pakad tBadD = egui.gfxLoadMtex("bad_dim.mtex");
+            dikha f"{tid > 0}|{tBadM}|{tBadS}|{tBadD}";
+
+            egui.app("M1Parity3D", () => {
+                egui.gfxBegin3D(0.0, 2.0, -5.0, 0.0, 0.0, 70.0, 0.1, 200.0, 0.1, 0.2, 0.3, 10.0, 100.0);
+                pakad d8 = egui.gfxDrawMesh(mid, tid, 1.0, 2.0, 3.0, 0.5, 1.0, 0);
+                pakad d10 = egui.gfxDrawMesh(mid, tid, 4.0, 5.0, 6.0, 0.5, 1.0, 1, 1.57, -0.25);
+                egui.gfxEnd3D();
+                dikha f"{d8}|{d10}";
+            });
+        )raw";
+        std::string interpOut = runWithTypeCheck(parityAssetAnd3d);
+        std::string nativeOut = runNativeAndCapture(parityAssetAnd3d);
+        std::string expected =
+            "han\nhan\nnhi\nnhi\nnhi\n"
+            "5\n1413566279\n5\n0\n"
+            "3\n3\n"
+            "true|false|false|false|false|false\n"
+            "true|-1|-1|-1\n"
+            "true|true\n";
+        assert(interpOut == expected);
+        assert(interpOut == nativeOut);
+
+        // 5b. VM vs AOT Arity Rejection Parity on gfxDrawMesh, gfxLoadM3d, gfxLoadMtex
+        const std::vector<std::string> badArityCases = {
+            R"raw(import "egui"; egui.app("BadArity1", () => { egui.gfxDrawMesh(1); });)raw",
+            R"raw(import "egui"; egui.app("BadArity11", () => { egui.gfxDrawMesh(1, 0, 0.0, 0.0, 0.0, 0.0, 1.0, 0, 0.0, 0.0, 0.0); });)raw",
+            R"raw(import "egui"; egui.gfxLoadM3d(1);)raw",
+            R"raw(import "egui"; egui.gfxLoadM3d(1, "sub/tri.m3d", 2);)raw",
+            R"raw(import "egui"; egui.gfxLoadMtex();)raw",
+            R"raw(import "egui"; egui.gfxLoadMtex("tex_near.mtex", han, 99);)raw",
+        };
+        for (const auto &badCode : badArityCases) {
+            bool vmRejected = false;
+            try {
+                (void)runWithTypeCheck(badCode);
+            } catch (const std::exception &) {
+                vmRejected = true;
+            }
+            assert(vmRejected);
+
+            bool aotRejected = false;
+            try {
+                (void)runNativeAndCapture(badCode);
+            } catch (const std::runtime_error &e) {
+                if (std::string(e.what()).find("non-zero") != std::string::npos) {
+                    aotRejected = true;
+                }
+            }
+            assert(aotRejected);
+        }
+    }
+
+    // Restore MEME_ASSET_DIR
+#if defined(_WIN32)
+    _putenv_s("MEME_ASSET_DIR", hadAssetEnv ? savedAssetEnv.c_str() : "");
+#else
+    if (hadAssetEnv) setenv("MEME_ASSET_DIR", savedAssetEnv.c_str(), 1);
+    else unsetenv("MEME_ASSET_DIR");
+#endif
+
+    // 6. MemePackager::detail::mergeTapriConfig "assets" traversal & outside-root rejection
+    {
+        {
+            std::ofstream(tmpRoot / "proj" / "tapri.json") << R"({
+              "name": "m1-pkg-test",
+              "assets": [
+                "assets",
+                "../outside",
+                "..\\outside",
+                "assets/../../outside",
+                "/tmp",
+                "C:\\outside"
+              ]
+            })";
+            std::ofstream(tmpRoot / "proj" / "src" / "main.meme") << "dikha \"ok\";\n";
+        }
+        std::error_code ec;
+        fs::create_directory_symlink(outsideDir, tmpRoot / "proj" / "symlink_out", ec);
+        if (!ec) {
+            std::ofstream(tmpRoot / "proj" / "tapri.json") << R"({
+              "name": "m1-pkg-test",
+              "assets": [
+                "assets",
+                "../outside",
+                "..\\outside",
+                "assets/../../outside",
+                "symlink_out",
+                "/tmp"
+              ]
+            })";
+        }
+        auto cfg = MemePackager::detail::mergeTapriConfig(tmpRoot / "proj" / "src" / "main.meme", MemePackager::PackageConfig{});
+        assert(cfg.assetDirs.size() == 1);
+        assert(fs::weakly_canonical(cfg.assetDirs[0], ec) == fs::weakly_canonical(assetDir, ec));
+    }
+
+    fs::remove_all(tmpRoot);
+    std::cout << "PASSED\n";
+}
+
 int main()
 {
     std::cout << "========================================\n";
@@ -4113,6 +4503,7 @@ int main()
     testPureMemeEvalAndWebHostingArtifacts();
     testWebDomFontsIconsMotionJsBridgeAndSsr();
     testM1LanguageTypeCheckerAndStdlibParity();
+    testM1Engine3dAndAssetParity();
 
     std::cout << "========================================\n";
     std::cout << "✅ ALL TESTS PASSED SUCCESSFULLY! Wah bete mauj kardi!\n";

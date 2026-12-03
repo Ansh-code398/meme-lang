@@ -1,0 +1,218 @@
+// apps/memecity/src/audio.meme
+// Clean 22050Hz Procedural Audio Synthesizer: Smooth Engine, Drift Tire Screech, Siren, Gunshots & Car Radio
+
+import "math";
+import "native";
+
+fn pushSample16(pcm, ampFloat) {
+    let clamped = math.clamp(ampFloat, -1.0, 1.0);
+    let s = math.floor(clamped * 30000.0);
+    pcm.push_u16_le(s & 65535);
+}
+
+fn edgeRamp(i, total) {
+    let atk = math.min(1.0, (i * 1.0) / 88.0);
+    let rel = math.min(1.0, ((total - 1 - i) * 1.0) / 110.0);
+    return atk * rel;
+}
+
+fn synthNoiseHit(samples, f0, f1, decay, nMix, gain) {
+    let pcm = bytes(0);
+    pcm.reserve(samples * 2);
+    let ph = 0.0;
+    let seed = 4321;
+    for i in 0..samples {
+        let t = i / samples;
+        let fr = f0 + (f1 - f0) * t;
+        ph = ph + (6.283185 * fr / 22050.0);
+        let env = edgeRamp(i, samples) * math.exp(-decay * t);
+        seed = ((seed * 1103515245 + 12345) & 2147483647);
+        let rnd = ((seed & 65535) / 32767.5) - 1.0;
+        let sig = (math.sin(ph) * (1.0 - nMix) + rnd * nMix) * env;
+        pushSample16(pcm, sig * gain);
+    }
+    return native.audio.createPcm(pcm, 22050);
+}
+
+fn synthEnginePulse() {
+    // Soft warm low-pass harmonic hum (no harsh saw buzz!)
+    let samples = 6600; // 0.30s smooth overlapping pad
+    let pcm = bytes(0);
+    pcm.reserve(samples * 2);
+    for i in 0..samples {
+        let t = i / samples;
+        let env = math.sin(3.14159 * t);
+        let p = 6.283185 * 58.0 * i / 22050.0;
+        let sig = (math.sin(p) * 0.65 + math.sin(p * 2.0) * 0.25) * env;
+        pushSample16(pcm, sig * 0.30);
+    }
+    return native.audio.createPcm(pcm, 22050);
+}
+
+fn synthSirenPulse() {
+    let samples = 11025; // 0.50s clean two-tone siren
+    let pcm = bytes(0);
+    pcm.reserve(samples * 2);
+    let ph = 0.0;
+    for i in 0..samples {
+        let t = i / samples;
+        let fr = 620.0 + math.sin(t * 6.283185) * 180.0;
+        ph = ph + (6.283185 * fr / 22050.0);
+        let env = edgeRamp(i, samples);
+        pushSample16(pcm, math.sin(ph) * 0.34 * env);
+    }
+    return native.audio.createPcm(pcm, 22050);
+}
+
+fn synthHorn() {
+    let samples = 4800;
+    let pcm = bytes(0);
+    pcm.reserve(samples * 2);
+    for i in 0..samples {
+        let env = edgeRamp(i, samples);
+        let p1 = 6.283185 * 349.0 * i / 22050.0;
+        let p2 = 6.283185 * 440.0 * i / 22050.0;
+        pushSample16(pcm, (math.sin(p1) + math.sin(p2)) * 0.28 * env);
+    }
+    return native.audio.createPcm(pcm, 22050);
+}
+
+fn synthRadioNote(freq, bassMode) {
+    let samples = 8820;
+    let pcm = bytes(0);
+    pcm.reserve(samples * 2);
+    for i in 0..samples {
+        let t = i / samples;
+        let env = edgeRamp(i, samples) * math.exp(-3.6 * t);
+        let p = 6.283185 * freq * i / 22050.0;
+        let wave = bassMode ? (math.sin(p) * 0.70 + math.sin(p * 0.5) * 0.30) : (math.sin(p) * 0.78 + math.sin(p * 2.0) * 0.22);
+        pushSample16(pcm, wave * 0.30 * env);
+    }
+    return native.audio.createPcm(pcm, 22050);
+}
+
+fn synthExplosion() {
+    let samples = 13230;
+    let pcm = bytes(0);
+    pcm.reserve(samples * 2);
+    let ph = 0.0;
+    let seed = 8881;
+    for i in 0..samples {
+        let t = i / samples;
+        let fr = 110.0 * (1.0 - t * 0.76);
+        ph = ph + (6.283185 * fr / 22050.0);
+        let env = edgeRamp(i, samples) * math.exp(-3.2 * t);
+        seed = ((seed * 1103515245 + 12345) & 2147483647);
+        let rnd = ((seed & 65535) / 32767.5) - 1.0;
+        pushSample16(pcm, (math.sin(ph) * 0.50 + rnd * 0.60) * env * 0.75);
+    }
+    return native.audio.createPcm(pcm, 22050);
+}
+
+fn createAudioBank() {
+    return {
+        "fullInit": jhooth,
+        "muted": jhooth,
+        "musicOn": sach,
+        "radioStation": 1,
+        "engine": -1,
+        "screech": -1,
+        "horn": -1,
+        "siren": -1,
+        "door": -1,
+        "crash": -1,
+        "explode": -1,
+        "pistol": -1,
+        "shotgun": -1,
+        "pickup": -1,
+        "click": synthNoiseHit(900, 720.0, 460.0, 14.0, 0.12, 0.48),
+        "radioNotes": [],
+        "engCd": 0.0,
+        "screechCd": 0.0,
+        "sirenCd": 0.0,
+        "radioCd": 0.0,
+        "radioStep": 0
+    };
+}
+
+fn ensureAudioReady(bank) {
+    if (bank["fullInit"]) { return; }
+    bank["fullInit"] = sach;
+    bank["radioNotes"] = [
+        synthRadioNote(261.6, sach),
+        synthRadioNote(311.1, jhooth),
+        synthRadioNote(392.0, jhooth),
+        synthRadioNote(466.2, jhooth),
+        synthRadioNote(523.3, jhooth)
+    ];
+    bank["engine"] = synthEnginePulse();
+    bank["screech"] = synthNoiseHit(3200, 780.0, 1080.0, 5.5, 0.45, 0.34);
+    bank["horn"] = synthHorn();
+    bank["siren"] = synthSirenPulse();
+    bank["door"] = synthNoiseHit(1800, 185.0, 80.0, 9.0, 0.35, 0.58);
+    bank["crash"] = synthNoiseHit(5200, 220.0, 62.0, 6.2, 0.68, 0.72);
+    bank["explode"] = synthExplosion();
+    bank["pistol"] = synthNoiseHit(2800, 480.0, 105.0, 10.5, 0.62, 0.70);
+    bank["shotgun"] = synthNoiseHit(4500, 270.0, 58.0, 7.5, 0.72, 0.76);
+    bank["pickup"] = synthRadioNote(659.2, jhooth);
+}
+
+fn getRadioName(st) {
+    if (st == 1) { return "98.3 Mirchi Mumbai"; }
+    if (st == 2) { return "Marine Synthwave"; }
+    if (st == 3) { return "Mumbai Police Scanner"; }
+    return "Radio Off";
+}
+
+fn playSfx(bank, key, gain, pitch) {
+    if (bank["muted"]) { return; }
+    if (key != "click") { ensureAudioReady(bank); }
+    let sid = bank[key];
+    if (sid > 0) {
+        native.audio.playPcm(sid, gain, pitch);
+    }
+}
+
+fn stepContinuousAudio(bank, inCar, speedAbs, maxSpd, drifting, sirenActive, dt) {
+    if (bank["muted"]) { return; }
+    ensureAudioReady(bank);
+
+    bank["engCd"] = bank["engCd"] - dt;
+    if (inCar && speedAbs > 1.5 && bank["engCd"] <= 0.0) {
+        bank["engCd"] = 0.22;
+        let ratio = math.clamp(speedAbs / math.max(10.0, maxSpd), 0.0, 1.0);
+        native.audio.playPcm(bank["engine"], 0.16 + ratio * 0.14, 0.78 + ratio * 1.15);
+    }
+
+    bank["screechCd"] = bank["screechCd"] - dt;
+    if (inCar && drifting && bank["screechCd"] <= 0.0) {
+        bank["screechCd"] = 0.20;
+        native.audio.playPcm(bank["screech"], 0.28, 0.96);
+    }
+
+    bank["sirenCd"] = bank["sirenCd"] - dt;
+    if (sirenActive && bank["sirenCd"] <= 0.0) {
+        bank["sirenCd"] = 0.52;
+        native.audio.playPcm(bank["siren"], 0.34, 1.0);
+    }
+
+    bank["radioCd"] = bank["radioCd"] - dt;
+    let st = bank["radioStation"];
+    if (inCar && bank["musicOn"] && st > 0 && bank["radioCd"] <= 0.0) {
+        let notes = bank["radioNotes"];
+        let idx = bank["radioStep"];
+        bank["radioStep"] = (idx + 1) % 8;
+        if (st == 1) {
+            bank["radioCd"] = 0.38;
+            let pat1 = [0, 2, 1, 4, 0, 2, 3, 2];
+            native.audio.playPcm(notes[pat1[idx]], 0.24, 1.0);
+        } else if (st == 2) {
+            bank["radioCd"] = 0.42;
+            let pat2 = [0, 1, 2, 4, 2, 3, 1, 0];
+            native.audio.playPcm(notes[pat2[idx]], 0.22, 1.12);
+        } else {
+            bank["radioCd"] = 1.40;
+            native.audio.playPcm(bank["click"], 0.18, 0.70);
+        }
+    }
+}

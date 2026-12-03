@@ -666,6 +666,8 @@ struct Gfx3dDrawCmd {
     float rotY = 0.0f;
     float scale = 1.0f;
     int passMode = 0; // 0 = opaque, 1 = cutout, 2 = translucent
+    float rotX = 0.0f;
+    float rotZ = 0.0f;
 };
 
 struct Gfx3dCameraPass {

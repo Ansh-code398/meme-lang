@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MEME City
+Comment=MEME City (Mumbai Edition) — Open-World 3D Car Action, Naka Bandi Police Chases & Indian Meme Missions in Pure MEMElang
+Exec=/usr/local/bin/memecity
+Icon=memecity
+Terminal=false
+Categories=Utility;
+StartupWMClass=memecity
+MimeType=x-scheme-handler/memecity;

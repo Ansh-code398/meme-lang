@@ -100,9 +100,20 @@ inline WinMat4 buildWinView(float cx, float cy, float cz, float yaw, float pitch
     v.m[15] = 1.0f;
     return v;
 }
-inline WinMat4 buildWinModel(float mx, float my, float mz, float rotY, float scale) {
-    float c = std::cos(rotY), s = std::sin(rotY);
-    WinMat4 m{}; m.m[0] = c * scale; m.m[2] = -s * scale; m.m[5] = scale; m.m[8] = s * scale; m.m[10] = c * scale;
+inline WinMat4 buildWinModel(float mx, float my, float mz, float rotY, float scale, float rotX = 0.0f, float rotZ = 0.0f) {
+    float cx = std::cos(rotX), sx = std::sin(rotX);
+    float cy = std::cos(rotY), sy = std::sin(rotY);
+    float cz = std::cos(rotZ), sz = std::sin(rotZ);
+    WinMat4 m{};
+    m.m[0]  = (cy * cz + sy * sx * sz) * scale;
+    m.m[1]  = (cx * sz) * scale;
+    m.m[2]  = (-sy * cz + cy * sx * sz) * scale;
+    m.m[4]  = (-cy * sz + sy * sx * cz) * scale;
+    m.m[5]  = (cx * cz) * scale;
+    m.m[6]  = (sy * sz + cy * sx * cz) * scale;
+    m.m[8]  = (sy * cx) * scale;
+    m.m[9]  = (-sx) * scale;
+    m.m[10] = (cy * cx) * scale;
     m.m[12] = mx; m.m[13] = my; m.m[14] = mz; m.m[15] = 1.0f;
     return m;
 }
@@ -415,13 +426,11 @@ struct WinD3D11State {
                     if (dc.passMode != mode) continue;
                     auto mit = meshCache.find(dc.meshId);
                     if (mit == meshCache.end() || !mit->second.vb || !mit->second.ib || mit->second.indexCount == 0) continue;
-                    WinMat4 model = buildWinModel(dc.modelX, dc.modelY, dc.modelZ, dc.rotY, dc.scale);
+                    WinMat4 model = buildWinModel(dc.modelX, dc.modelY, dc.modelZ, dc.rotY, dc.scale, dc.rotX, dc.rotZ);
                     WinMat4 mvp = mulWinMat4(vpMat, model);
-                    auto transposeTo = [](const WinMat4 &in, float *out) {
-                        for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) out[r * 4 + c] = in.m[c * 4 + r];
-                    };
                     struct { float mvp[16]; float model[16]; float cam[3]; float fogS; float fogC[3]; float fogE; float cut; float pad[3]; } cb{};
-                    transposeTo(mvp, cb.mvp); transposeTo(model, cb.model);
+                    std::memcpy(cb.mvp, mvp.m, sizeof(cb.mvp));
+                    std::memcpy(cb.model, model.m, sizeof(cb.model));
                     cb.cam[0] = p.camX; cb.cam[1] = p.camY; cb.cam[2] = p.camZ;
                     cb.fogS = p.fogStart; cb.fogC[0] = p.skyR; cb.fogC[1] = p.skyG; cb.fogC[2] = p.skyB; cb.fogE = p.fogEnd;
                     cb.cut = (mode == 1) ? 1.0f : 0.0f;
